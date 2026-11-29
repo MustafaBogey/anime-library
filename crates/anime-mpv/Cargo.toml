@@ -1,0 +1,32 @@
+[package]
+name = "anime-mpv"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "libmpv video player for AnimeRune: render API frames (GPU shared textures, or software) into a rune::NativeSurface"
+
+# Standalone: its own workspace and target dir. The app depends on it by path.
+[workspace]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+libloading = "0.8"
+
+# The GPU render path: WGL + WGL_NV_DX_interop2 + D3D11 shared textures (the version Rune uses).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+# Cargo doesn't inherit a dependency's patches; Rune asks apps to repeat its table at the same rev.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

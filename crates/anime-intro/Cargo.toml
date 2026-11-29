@@ -1,0 +1,36 @@
+[package]
+name = "anime-intro"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Violet Eclipse: AnimeRune's 7-second launch intro, rendered live with Rune."
+
+# A standalone crate for now: its own workspace, lock file and target dir.
+[workspace]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+
+
+[dev-dependencies]
+# `--snap`, `--frames`, `--trace` in release builds of the preview too (debug builds always have them).
+rune = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3", features = ["tooling"] }
+
+# Cargo doesn't inherit a dependency's patches; Rune asks apps to repeat its table at the same rev.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+
+[[example]]
+name = "preview"
+path = "examples/preview.rs"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

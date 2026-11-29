@@ -1,0 +1,904 @@
+//! Service-level tests for `anime_core::Library`: scan → views, watch-state
+//! commands, settings, events, safety guards and migration. Everything runs
+//! in throwaway temp dirs with fixture files (not real media).
+
+use anime_core::{CoreEvent, Library, OpenOptions, SettingsPatch};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub struct Fixture {
+    pub root: PathBuf,
+    pub media: PathBuf,
+    pub lib: Library,
+    pub rx: Receiver<CoreEvent>,
+}
+
+impl Fixture {
+    pub fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "anime_core_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let lib = Library::open_with(
+            root.join("data"),
+            OpenOptions {
+                background_workers: false,
+            },
+        )
+        .unwrap();
+        let rx = lib.subscribe();
+        Self {
+            root,
+            media,
+            lib,
+            rx,
+        }
+    }
+
+    pub fn video(&self, rel: &str) -> PathBuf {
+        let p = self.media.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"fixture, not media").unwrap();
+        p
+    }
+
+    pub fn wait_for(
+        &self,
+        timeout: Duration,
+        pred: impl Fn(&CoreEvent) -> bool,
+    ) -> Option<CoreEvent> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(ev) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                if pred(&ev) {
+                    return Some(ev);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn scan(&self) {
+        self.lib
+            .save_settings(&SettingsPatch {
+                library_roots: Some(vec![self.media.to_string_lossy().into_owned()]),
+                ..Default::default()
+            })
+            .unwrap();
+        self.lib.rescan();
+        self.wait_for(Duration::from_secs(60), |e| {
+            matches!(e, CoreEvent::ScanFinished { full: true, .. })
+        })
+        .expect("scan finished");
+    }
+
+    pub fn drain(&self) -> Vec<CoreEvent> {
+        self.rx.try_iter().collect()
+    }
+
+    pub fn exec(&self, sql: &str) {
+        rusqlite::Connection::open(self.lib.db_path())
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    pub fn query_i64(&self, sql: &str) -> i64 {
+        rusqlite::Connection::open(self.lib.db_path())
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn two_show_fixture() -> Fixture {
+    let f = Fixture::new("lib");
+    for n in 1..=3 {
+        f.video(&format!(
+            "Alpha Show/[Grp] Alpha Show - {:02} [1080p].mkv",
+            n
+        ));
+    }
+    for n in 1..=2 {
+        f.video(&format!("Beta Show/Season 1/Beta Show - S01E{:02}.mkv", n));
+        f.video(&format!("Beta Show/Season 2/Beta Show - S02E{:02}.mkv", n));
+    }
+    f.scan();
+    f
+}
+
+fn title_id(f: &Fixture, name: &str) -> i64 {
+    f.lib
+        .get_library()
+        .unwrap()
+        .titles
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "title {} not in {:?}",
+                name,
+                f.lib
+                    .get_library()
+                    .unwrap()
+                    .titles
+                    .iter()
+                    .map(|t| &t.name)
+                    .collect::<Vec<_>>()
+            )
+        })
+        .id
+}
+
+#[test]
+fn scan_builds_library_and_title_views() {
+    let f = two_show_fixture();
+    let view = f.lib.get_library().unwrap();
+    let names: Vec<&str> = view.titles.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["Alpha Show", "Beta Show"], "name-sorted cards");
+    assert_eq!(view.scan.app_version, anime_core::APP_VERSION);
+    assert!(!view.scan.running);
+    let alpha = &view.titles[0];
+    assert_eq!(
+        (
+            alpha.episodes_total,
+            alpha.episodes_watched,
+            alpha.progress_pct
+        ),
+        (3, 0, 0)
+    );
+    assert!(alpha
+        .art_url
+        .starts_with(&format!("http://althumb.localhost/title/{}?v=", alpha.id)));
+    assert_eq!(alpha.art_path, None);
+
+    let beta = f.lib.get_title(view.titles[1].id).unwrap();
+    let order: Vec<(i64, f64)> = beta
+        .episodes
+        .iter()
+        .map(|e| (e.season, e.episode_number))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(1, 1.0), (1, 2.0), (2, 1.0), (2, 2.0)],
+        "season, number ascending"
+    );
+    let e = &beta.episodes[0];
+    assert_eq!(e.file_name, "Beta Show - S01E01.mkv");
+    assert!(!e.watched && !e.missing && !e.favorite);
+    assert_eq!(e.resume_label, None);
+
+    let err = f.lib.get_title(999_999).unwrap_err();
+    assert!(matches!(err, anime_core::Error::NotFound(_)));
+
+    // the scan announced itself
+    let status = f.lib.get_status().unwrap();
+    assert!(!status.scan.running);
+    assert!(!status.player.active);
+}
+
+#[test]
+fn json_shapes_match_the_old_api() {
+    let f = two_show_fixture();
+    let id = title_id(&f, "Alpha Show");
+    let card = serde_json::to_value(&f.lib.get_library().unwrap().titles[0]).unwrap();
+    for key in [
+        "id",
+        "name",
+        "art_url",
+        "watched",
+        "favorite_count",
+        "episodes_total",
+        "episodes_watched",
+        "progress_pct",
+        "last_played_at",
+    ] {
+        assert!(card.get(key).is_some(), "TitleCard.{} missing", key);
+    }
+    let detail = serde_json::to_value(f.lib.get_title(id).unwrap()).unwrap();
+    for key in [
+        "id",
+        "name",
+        "folder_path",
+        "watched",
+        "art_url",
+        "episodes",
+        "season_labels",
+    ] {
+        assert!(detail.get(key).is_some(), "TitleDetail.{} missing", key);
+    }
+    let ep = &detail["episodes"][0];
+    assert!(
+        ep["episode_number"].is_i64(),
+        "whole episode numbers serialize as integers: {}",
+        ep
+    );
+    assert!(ep["episode_end"].is_null());
+    for key in [
+        "id",
+        "season",
+        "episode_number",
+        "episode_end",
+        "file_name",
+        "watched",
+        "position_ms",
+        "duration_ms",
+        "progress_pct",
+        "resume_label",
+        "thumb_url",
+        "missing",
+        "kind",
+        "favorite",
+    ] {
+        assert!(ep.get(key).is_some(), "Episode.{} missing", key);
+    }
+    let settings = serde_json::to_value(f.lib.get_settings().unwrap()).unwrap();
+    for key in [
+        "library_roots",
+        "watched_threshold_pct",
+        "resume_trigger_sec",
+        "mpc_port",
+        "http_port",
+        "art_fetch_enabled",
+        "intro_enabled",
+        "sticky_continue",
+        "reconcile_cadence",
+        "watch_react",
+        "unparsed",
+        "thumb_failures",
+    ] {
+        assert!(settings.get(key).is_some(), "Settings.{} missing", key);
+    }
+    let status = serde_json::to_value(f.lib.get_status().unwrap()).unwrap();
+    assert!(status["scan"]["walk_errors"].is_array());
+    assert!(status["thumb_queue"]["titles_missing_art"].is_i64());
+    assert!(status["player"]["active"].is_boolean());
+}
+
+#[test]
+fn watched_favorite_and_bulk_commands() {
+    let f = two_show_fixture();
+    let alpha = title_id(&f, "Alpha Show");
+    let eps: Vec<i64> = f
+        .lib
+        .get_title(alpha)
+        .unwrap()
+        .episodes
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    f.drain();
+
+    f.lib.set_episode_watched(eps[0], true).unwrap();
+    f.lib.set_episode_watched(eps[1], true).unwrap();
+    let t = f.lib.get_title(alpha).unwrap();
+    assert!(
+        t.episodes[0].watched && !t.watched,
+        "title not watched until the last episode"
+    );
+    let card = f
+        .lib
+        .get_library()
+        .unwrap()
+        .titles
+        .into_iter()
+        .find(|c| c.id == alpha)
+        .unwrap();
+    assert_eq!((card.episodes_watched, card.progress_pct), (2, 66));
+    f.lib.set_episode_watched(eps[2], true).unwrap();
+    assert!(
+        f.lib.get_title(alpha).unwrap().watched,
+        "last episode rolls the title up"
+    );
+    let evs = f.drain();
+    assert!(evs.contains(&CoreEvent::TitleChanged { title_id: alpha }));
+    assert!(evs.contains(&CoreEvent::ContinueChanged));
+
+    // unwatching an episode resets its position but leaves the title flag
+    f.exec(&format!(
+        "UPDATE episodes SET position_ms = 50000 WHERE id = {}",
+        eps[0]
+    ));
+    f.lib.set_episode_watched(eps[0], false).unwrap();
+    let t = f.lib.get_title(alpha).unwrap();
+    assert!(!t.episodes[0].watched);
+    assert_eq!(t.episodes[0].position_ms, 0);
+
+    f.lib.set_episode_favorite(eps[1], true).unwrap();
+    let card = f
+        .lib
+        .get_library()
+        .unwrap()
+        .titles
+        .into_iter()
+        .find(|c| c.id == alpha)
+        .unwrap();
+    assert_eq!(card.favorite_count, 1);
+    assert!(f.lib.set_episode_favorite(987_654, true).is_err());
+
+    // bulk by season
+    let beta = title_id(&f, "Beta Show");
+    f.lib.set_title_watched_bulk(beta, true, Some(2)).unwrap();
+    let t = f.lib.get_title(beta).unwrap();
+    assert!(t
+        .episodes
+        .iter()
+        .filter(|e| e.season == 2)
+        .all(|e| e.watched));
+    assert!(t
+        .episodes
+        .iter()
+        .filter(|e| e.season == 1)
+        .all(|e| !e.watched));
+    assert!(!t.watched);
+    f.lib.set_title_watched_bulk(beta, true, None).unwrap();
+    assert!(f.lib.get_title(beta).unwrap().watched);
+    f.lib.set_title_watched_bulk(beta, false, None).unwrap();
+    let t = f.lib.get_title(beta).unwrap();
+    assert!(!t.watched && t.episodes.iter().all(|e| !e.watched));
+    assert!(f.lib.set_title_watched_bulk(424_242, true, None).is_err());
+
+    f.lib.set_title_flag_watched(beta, true).unwrap();
+    let t = f.lib.get_title(beta).unwrap();
+    assert!(
+        t.watched && t.episodes.iter().all(|e| !e.watched),
+        "flag only"
+    );
+}
+
+#[test]
+fn continue_row_rules() {
+    let f = two_show_fixture();
+    let alpha = title_id(&f, "Alpha Show");
+    let beta = title_id(&f, "Beta Show");
+    let a: Vec<i64> = f
+        .lib
+        .get_title(alpha)
+        .unwrap()
+        .episodes
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    let b: Vec<i64> = f
+        .lib
+        .get_title(beta)
+        .unwrap()
+        .episodes
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    f.exec(&format!(
+        "UPDATE episodes SET position_ms = 29999, last_played_at = '2026-01-01T10:00:00' WHERE id = {a0};
+         UPDATE episodes SET position_ms = 65000, duration_ms = 1400000, last_played_at = '2026-01-02T10:00:00' WHERE id = {a1};
+         UPDATE episodes SET position_ms = 3723000, last_played_at = '2026-01-03T10:00:00' WHERE id = {b0};
+         UPDATE episodes SET position_ms = 40000, last_played_at = '2026-01-01T09:00:00' WHERE id = {b1};",
+        a0 = a[0], a1 = a[1], b0 = b[0], b1 = b[1]
+    ));
+    let items = f.lib.get_continue().unwrap();
+    let got: Vec<(i64, i64)> = items.iter().map(|i| (i.title_id, i.episode_id)).collect();
+    assert_eq!(
+        got,
+        vec![(beta, b[0]), (alpha, a[1])],
+        "one per title, newest first, >= 30 s"
+    );
+    assert_eq!(items[0].resume_label, "1:02:03");
+    assert_eq!(items[1].resume_label, "1:05");
+    assert_eq!(items[1].duration_ms, 1_400_000);
+
+    // resume trigger is a setting
+    f.lib
+        .save_settings(&SettingsPatch {
+            resume_trigger_sec: Some(70),
+            ..Default::default()
+        })
+        .unwrap();
+    let got: Vec<i64> = f
+        .lib
+        .get_continue()
+        .unwrap()
+        .iter()
+        .map(|i| i.episode_id)
+        .collect();
+    assert_eq!(got, vec![b[0]]);
+    f.lib
+        .save_settings(&SettingsPatch {
+            resume_trigger_sec: Some(30),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // hidden titles drop out; missing episodes too
+    f.lib.hide_continue(beta).unwrap();
+    let got: Vec<i64> = f
+        .lib
+        .get_continue()
+        .unwrap()
+        .iter()
+        .map(|i| i.title_id)
+        .collect();
+    assert_eq!(got, vec![alpha]);
+    f.exec(&format!(
+        "UPDATE episodes SET missing = 1 WHERE id = {}",
+        a[1]
+    ));
+    assert!(f.lib.get_continue().unwrap().is_empty());
+
+    // a resume label on the detail page too
+    let t = f.lib.get_title(beta).unwrap();
+    assert_eq!(t.episodes[0].resume_label.as_deref(), Some("1:02:03"));
+}
+
+#[test]
+fn settings_defaults_validation_and_events() {
+    let f = Fixture::new("settings");
+    let s = f.lib.get_settings().unwrap();
+    assert_eq!(s.watched_threshold_pct, 95);
+    assert_eq!(s.resume_trigger_sec, 30);
+    assert_eq!(s.reconcile_cadence, "24h");
+    assert_eq!(s.watch_react, "quiet30m");
+    assert_eq!(s.intro_enabled, "on");
+    assert!(s.art_fetch_enabled && s.sticky_continue);
+    assert!(s.library_roots.is_empty());
+
+    f.drain();
+    f.lib
+        .save_settings(&SettingsPatch {
+            watch_react: Some("instant".into()),
+            sticky_continue: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let s = f.lib.get_settings().unwrap();
+    assert_eq!(s.watch_react, "instant");
+    assert!(!s.sticky_continue);
+    assert_eq!(s.reconcile_cadence, "24h", "untouched fields kept");
+    assert!(f.drain().contains(&CoreEvent::SettingsChanged));
+
+    for bad in [
+        serde_json::json!({"reconcile_cadence": "2h"}),
+        serde_json::json!({"watch_react": "sometimes"}),
+        serde_json::json!({"intro_enabled": "maybe"}),
+        serde_json::json!({"library_roots": "E:\\Anime"}),
+    ] {
+        assert!(
+            matches!(
+                f.lib.save_settings_json(&bad),
+                Err(anime_core::Error::Invalid(_))
+            ),
+            "{}",
+            bad
+        );
+    }
+    // computed surfaces are never persisted
+    f.lib
+        .save_settings_json(&serde_json::json!({"unparsed": [1], "http_port": 8123}))
+        .unwrap();
+    assert_eq!(f.lib.get_settings().unwrap().http_port, 8123);
+    assert_eq!(
+        f.query_i64("SELECT COUNT(*) FROM settings WHERE key = 'unparsed'"),
+        0
+    );
+}
+
+// the protected dirs are the Windows apps' (%LOCALAPPDATA%, C:\Opencode)
+#[cfg(windows)]
+#[test]
+fn protected_dirs_are_refused_untouched() {
+    let base = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap());
+    for dir in [
+        base.join("AnimeLibrary"),
+        base.join("AnimeLibraryNext"),
+        PathBuf::from(r"C:\Opencode\dev\AnimeWorld"),
+    ] {
+        assert!(
+            matches!(Library::open(&dir), Err(anime_core::Error::Protected(_))),
+            "{}",
+            dir.display()
+        );
+    }
+    let f = Fixture::new("guard");
+    let legacy = base.join("AnimeLibrary");
+    assert!(matches!(
+        f.lib.migration_probe(&legacy),
+        Err(anime_core::Error::Protected(_))
+    ));
+    assert!(matches!(
+        f.lib.migrate_legacy(&legacy, true),
+        Err(anime_core::Error::Protected(_))
+    ));
+    let r = anime_core::migrate::migrate_from_legacy(
+        &legacy,
+        &f.root.join("x.db"),
+        &f.root.join("t"),
+        true,
+    );
+    assert!(!r.ok && r.error.unwrap().contains("protected"));
+    let bad = serde_json::json!({"library_roots": [base.join("AnimeLibraryNext").join("thumbs").to_string_lossy()]});
+    assert!(matches!(
+        f.lib.save_settings_json(&bad),
+        Err(anime_core::Error::Protected(_))
+    ));
+}
+
+#[test]
+fn explicit_migration_from_a_temp_legacy_dir() {
+    let f = Fixture::new("migrate");
+    let legacy = f.root.join("legacy");
+    std::fs::create_dir_all(legacy.join("thumbs/title")).unwrap();
+    {
+        let conn = rusqlite::Connection::open(legacy.join("library.db")).unwrap();
+        conn.execute_batch(anime_core::db::SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO titles(id, name, folder_path, path_key, art_path) VALUES(1,'Legacy Show','E:\\L','e:/l','title/1.webp');
+             INSERT INTO episodes(id, title_id, season, episode_number, file_path, path_key, position_ms, last_played_at)
+               VALUES(1,1,1,1,'E:\\L\\a.mkv','e:/l/a.mkv', 65000, '2026-01-01T00:00:00');",
+        )
+        .unwrap();
+        std::fs::write(legacy.join("thumbs/title/1.webp"), b"poster").unwrap();
+    }
+    let probe = f.lib.migration_probe(&legacy).unwrap();
+    assert!(probe.legacy_db_exists && probe.legacy_thumbs_exists);
+    f.drain();
+    let report = f.lib.migrate_legacy(&legacy, false).unwrap();
+    assert!(report.ok, "{:?}", report.error);
+    assert_eq!(
+        (report.titles, report.episodes, report.thumbs_copied),
+        (1, 1, 1)
+    );
+    assert!(f.drain().contains(&CoreEvent::LibraryChanged));
+    let view = f.lib.get_library().unwrap();
+    assert_eq!(view.titles[0].name, "Legacy Show");
+    assert!(view.titles[0]
+        .art_path
+        .as_deref()
+        .unwrap()
+        .ends_with("1.webp"));
+    assert!(
+        !view.titles[0].art_url.ends_with("v=0"),
+        "poster version from file mtime"
+    );
+    // the file is flagged missing=0 but does not exist here: Continue still lists it
+    assert_eq!(f.lib.get_continue().unwrap().len(), 1);
+    // refuses to clobber without force
+    assert!(!f.lib.migrate_legacy(&legacy, false).unwrap().ok);
+
+    // force starts from an empty thumbnail cache
+    let stale = f.lib.thumbs_dir().join("episode").join("999.webp");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, b"stale").unwrap();
+    let report = f.lib.migrate_legacy(&legacy, true).unwrap();
+    assert!(report.ok, "{:?}", report.error);
+    assert!(!stale.exists(), "force wiped thumbs/ first");
+    assert!(f.lib.thumbs_dir().join("title").join("1.webp").exists());
+    assert!(legacy.join("thumbs/title/1.webp").exists(), "legacy untouched");
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "anime_core_{}_{}_{}",
+        tag,
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn workers() -> OpenOptions {
+    OpenOptions {
+        background_workers: true,
+    }
+}
+
+fn no_workers() -> OpenOptions {
+    OpenOptions {
+        background_workers: false,
+    }
+}
+
+#[test]
+fn migration_is_refused_while_workers_run() {
+    let root = temp_dir("mig_busy");
+    let legacy = root.join("legacy");
+    std::fs::create_dir_all(&legacy).unwrap();
+    rusqlite::Connection::open(legacy.join("library.db"))
+        .unwrap()
+        .execute_batch(anime_core::db::SCHEMA)
+        .unwrap();
+    let data = root.join("data");
+    let live = Library::open_with(&data, workers()).unwrap();
+    assert!(matches!(
+        live.migrate_legacy(&legacy, true),
+        Err(anime_core::Error::Busy(_))
+    ));
+    // a worker-less handle on the same dir is refused too: the live
+    // instance holds the lock
+    let tool = Library::open_with(&data, no_workers()).unwrap();
+    assert!(matches!(
+        tool.migrate_legacy(&legacy, true),
+        Err(anime_core::Error::Busy(_))
+    ));
+    drop(live);
+    assert!(tool.migrate_legacy(&legacy, true).unwrap().ok);
+    drop(tool);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn second_worker_instance_is_refused_and_shutdown_joins_quickly() {
+    let root = temp_dir("lock");
+    let a = Library::open_with(&root, workers()).unwrap();
+    assert!(a.has_background_workers());
+    match Library::open_with(&root, workers()) {
+        Err(anime_core::Error::Busy(m)) => assert!(m.contains("animerune.lock"), "{}", m),
+        Err(e) => panic!("expected Busy, got {:?}", e),
+        Ok(_) => panic!("a second worker-running instance must be refused"),
+    }
+    // tools without workers may still open it
+    let tool = Library::open_with(&root, no_workers()).unwrap();
+    assert!(!tool.has_background_workers());
+    drop(tool);
+
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    assert!(a.shutdown(), "every worker joined");
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "shutdown interrupts the watcher's 30 s wait: {:?}",
+        t.elapsed()
+    );
+    assert!(a.shutdown(), "idempotent");
+    a.get_settings().unwrap(); // reads still work
+    drop(a);
+    // dropping the last handle released the lock
+    let b = Library::open_with(&root, workers()).unwrap();
+    let t = Instant::now();
+    drop(b); // last handle: joins its workers
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stored_roots_that_overlap_protected_dirs_are_never_scanned() {
+    let f = Fixture::new("stored_guard");
+    f.video("Open Show/Open Show - 01.mkv");
+    f.video("Guarded/Hidden Show/Hidden Show - 01.mkv");
+    anime_core::add_protected_dir(f.media.join("Guarded"));
+    let roots = vec![f.media.to_string_lossy().into_owned()];
+    // the media root CONTAINS a protected dir: refused on save
+    assert!(matches!(
+        f.lib.save_settings(&SettingsPatch {
+            library_roots: Some(roots.clone()),
+            ..Default::default()
+        }),
+        Err(anime_core::Error::Protected(_))
+    ));
+    // ... and when it is already stored (older build, hand edit), it is
+    // reported at open and skipped by every scan
+    f.exec(&format!(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES('library_roots', '{}')",
+        serde_json::to_string(&roots).unwrap().replace('\'', "''")
+    ));
+    let again = Library::open_with(f.root.join("data"), no_workers()).unwrap();
+    assert_eq!(again.rejected_library_roots(), roots.as_slice());
+    let rx = again.subscribe();
+    again.rescan();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(CoreEvent::ScanFinished { full: true, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+            break;
+        }
+    }
+    assert!(again.get_library().unwrap().titles.is_empty(), "root skipped entirely");
+    assert!(again
+        .scan_status()
+        .walk_errors
+        .iter()
+        .any(|e| e.contains("protected")));
+    // the stored value itself is left alone
+    assert_eq!(again.get_settings().unwrap().library_roots, roots);
+}
+
+// junctions (mklink /J) are Windows-only
+#[cfg(windows)]
+#[test]
+fn junctions_inside_a_root_are_not_followed() {
+    let f = Fixture::new("junction_root");
+    f.video("Open Show/Open Show - 01.mkv");
+    let outside = f.root.join("outside");
+    std::fs::create_dir_all(outside.join("Linked Show")).unwrap();
+    std::fs::write(outside.join("Linked Show").join("Linked Show - 01.mkv"), b"x").unwrap();
+    anime_core::add_protected_dir(&outside);
+    let ok = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(f.media.join("Link"))
+        .arg(&outside)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    assert!(ok, "mklink /J failed");
+    f.scan();
+    let names: Vec<String> = f
+        .lib
+        .get_library()
+        .unwrap()
+        .titles
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(names, vec!["Open Show".to_string()]);
+}
+
+#[test]
+fn malformed_settings_are_preserved_and_thresholds_clamped() {
+    let f = Fixture::new("malformed");
+    f.exec(
+        r#"INSERT OR REPLACE INTO settings(key, value) VALUES('library_roots', '"E:\\Anime"');
+           INSERT OR REPLACE INTO settings(key, value) VALUES('sticky_continue', '"yes"');
+           INSERT OR REPLACE INTO settings(key, value) VALUES('watched_threshold_pct', '10');
+           INSERT OR REPLACE INTO settings(key, value) VALUES('resume_trigger_sec', '-5');"#,
+    );
+    let s = f.lib.get_settings().unwrap();
+    assert!(s.library_roots.is_empty());
+    assert!(s.malformed.contains(&"library_roots".to_string()));
+    assert!(s.malformed.contains(&"sticky_continue".to_string()));
+    assert_eq!(s.watched_threshold_pct, 50, "clamped up to 50");
+    assert_eq!(s.resume_trigger_sec, 0, "clamped up to 0");
+
+    // the UI echoes what it was shown and changes one thing
+    f.lib
+        .save_settings(&SettingsPatch {
+            library_roots: Some(s.library_roots.clone()),
+            sticky_continue: Some(s.sticky_continue),
+            http_port: Some(8200),
+            ..Default::default()
+        })
+        .unwrap();
+    let raw = |k: &str| -> String {
+        rusqlite::Connection::open(f.lib.db_path())
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(raw("library_roots"), r#""E:\\Anime""#, "real roots not wiped");
+    assert_eq!(raw("sticky_continue"), r#""yes""#);
+    assert_eq!(f.lib.get_settings().unwrap().http_port, 8200);
+
+    // a genuinely different value replaces it
+    f.lib
+        .save_settings(&SettingsPatch {
+            sticky_continue: Some(false),
+            watched_threshold_pct: Some(250),
+            resume_trigger_sec: Some(-1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(raw("sticky_continue"), "false");
+    assert_eq!(raw("watched_threshold_pct"), "100", "stored clamped");
+    assert_eq!(raw("resume_trigger_sec"), "0");
+    assert!(!f.lib.get_settings().unwrap().malformed.contains(&"sticky_continue".to_string()));
+    // wrong types are refused rather than stored
+    assert!(matches!(
+        f.lib.save_settings_json(&serde_json::json!({"http_port": "8000"})),
+        Err(anime_core::Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn failed_thumbnail_jobs_are_requeued_when_the_file_is_back() {
+    let f = two_show_fixture();
+    let alpha = title_id(&f, "Alpha Show");
+    let ep = f.lib.get_title(alpha).unwrap().episodes[0].id;
+    f.exec(&format!(
+        "UPDATE thumb_jobs SET status = 'failed', attempts = 3, error = 'file missing'
+           WHERE target_type = 'episode' AND target_id = {ep};
+         UPDATE thumb_jobs SET status = 'failed', attempts = 3, error = 'no episode file for cover'
+           WHERE target_type = 'title' AND target_id = {alpha};
+         INSERT INTO thumb_jobs(target_type, target_id, job_type, status, attempts, error)
+           VALUES('episode', {ep}, 'frame', 'failed', 3, 'corrupt stream');"
+    ));
+    f.lib.rescan();
+    f.wait_for(Duration::from_secs(60), |e| {
+        matches!(e, CoreEvent::ScanFinished { full: true, .. })
+    })
+    .expect("rescan finished");
+    let q = |sql: &str| f.query_i64(sql);
+    assert_eq!(
+        q(&format!(
+            "SELECT COUNT(*) FROM thumb_jobs WHERE target_type = 'episode' AND target_id = {ep}
+             AND status = 'pending' AND attempts = 0"
+        )),
+        1,
+        "the missing-file failure is re-queued"
+    );
+    assert_eq!(
+        q(&format!(
+            "SELECT COUNT(*) FROM thumb_jobs WHERE target_type = 'title' AND target_id = {alpha} AND status = 'pending'"
+        )),
+        1
+    );
+    assert_eq!(
+        q("SELECT COUNT(*) FROM thumb_jobs WHERE error = 'corrupt stream' AND status = 'failed'"),
+        1,
+        "other failures are left alone"
+    );
+}
+
+#[test]
+fn retrying_art_clears_misses_and_download_failures() {
+    let f = two_show_fixture();
+    f.exec("UPDATE titles SET art_source = 'dlfail' WHERE name = 'Alpha Show';
+            UPDATE titles SET art_source = 'miss' WHERE name = 'Beta Show';");
+    f.lib.art_backfill(false).unwrap();
+    assert_eq!(f.query_i64("SELECT COUNT(*) FROM titles WHERE art_source IS NULL"), 0);
+    f.lib.art_backfill(true).unwrap();
+    assert_eq!(f.query_i64("SELECT COUNT(*) FROM titles WHERE art_source IS NULL"), 2);
+}
+
+#[test]
+fn callbacks_and_workers_start_on_open() {
+    let root = std::env::temp_dir().join(format!("anime_core_workers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = Library::open(&root).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = lib.on_event(move |e| {
+        let _ = tx.send(e.clone());
+    });
+    // first boot queues a full scan (empty roots → finishes quickly);
+    // the startup reconciliation may queue a second one
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut finished = false;
+    while Instant::now() < deadline && !finished {
+        if let Ok(CoreEvent::ScanFinished { full: true, .. }) =
+            rx.recv_timeout(Duration::from_millis(200))
+        {
+            finished = true;
+        }
+    }
+    assert!(finished, "first-run scan finished");
+    assert_eq!(
+        lib.get_settings().unwrap().watch_react,
+        "quiet30m",
+        "defaults seeded"
+    );
+    let status = lib.get_status().unwrap();
+    assert!(status.thumb_queue.worker_alive);
+    lib.remove_listener(id);
+    assert_eq!(lib.get_app_info().data_dir, root.to_string_lossy());
+    drop(lib);
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn default_data_dir_env_override() {
+    // Only this test touches the variable.
+    let tmp = std::env::temp_dir().join("anime_core_env_dir");
+    std::env::set_var("ANIMERUNE_DATA_DIR", &tmp);
+    assert_eq!(anime_core::default_data_dir(), tmp);
+    std::env::remove_var("ANIMERUNE_DATA_DIR");
+    let d = anime_core::default_data_dir();
+    assert!(d.ends_with("AnimeRune"), "{}", d.display());
+    #[cfg(windows)]
+    assert!(d.starts_with(Path::new(&std::env::var("LOCALAPPDATA").unwrap())));
+    #[cfg(target_os = "macos")]
+    assert!(d.starts_with(Path::new(&std::env::var("HOME").unwrap()).join("Library/Application Support")));
+}

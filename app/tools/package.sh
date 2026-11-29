@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Builds AnimeRune in release and assembles the portable folder (Linux; package.ps1 is Windows'):
+#
+#   dist/AnimeRune/
+#     animerune                 the app
+#     assets/eclipse-score.wav  the intro's score
+#     icons/hicolor/...         the eclipse mark as PNGs, for the .desktop entry (install.sh)
+#     README.txt                how to run it, and what it needs from the system
+#
+# Run from anywhere:  app/tools/package.sh [--no-build]
+# Fonts are compiled into the binary. libmpv and ffmpeg come from the system's packages, so
+# they aren't bundled: the engine finds libmpv.so.2 in the usual library folders, ffmpeg on PATH.
+set -euo pipefail
+
+app="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(dirname "$app")"
+dist="$root/dist/AnimeRune"
+
+if [[ "${1:-}" != "--no-build" ]]; then
+    (cd "$app" && cargo build --release)
+fi
+# the icon writer shares the release build's dependencies, so this is a quick link
+(cd "$app" && cargo build --release --example icon_png)
+
+bin="$app/target/release/animerune"
+icons="$app/target/release/examples/icon_png"
+score="$app/assets/eclipse-score.wav"
+for f in "$bin" "$icons" "$score"; do
+    [[ -f "$f" ]] || { echo "missing: $f" >&2; exit 1; }
+done
+
+rm -rf "$dist"
+mkdir -p "$dist/assets"
+cp "$bin" "$dist/animerune"
+cp "$score" "$dist/assets/eclipse-score.wav"
+"$icons" "$dist/icons/hicolor" >/dev/null
+
+cat > "$dist/README.txt" <<'EOF'
+Anime Library (AnimeRune) for Linux
+===================================
+
+Run ./animerune. No install needed; tools/install.sh in the source adds it to your launcher.
+
+What's here
+- animerune                 the app
+- assets/eclipse-score.wav  the launch intro's score (keep it next to the app)
+- icons/                    the app's icon, for a .desktop entry
+
+It needs, from your distribution:
+- mpv (for libmpv.so.2, the video engine). Arch: pacman -S mpv; Debian/Ubuntu: apt install libmpv2
+- ffmpeg (ffmpeg and ffprobe make the episode pictures). Without it the library still works.
+
+Your library lives in ~/.local/share/AnimeRune ($XDG_DATA_HOME/AnimeRune); set
+ANIMERUNE_DATA_DIR to use another folder.
+
+Only one copy runs at a time: launching it again brings the open window forward. Closing the
+window quits (your place in the episode is saved first); the tray icon has Open Library / Quit.
+EOF
+
+(cd "$dist" && find . -type f -not -path './icons/*' -printf '%-28P %8s bytes\n' | sort)
+echo "dist ready: $dist"

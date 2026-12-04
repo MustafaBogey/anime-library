@@ -35,8 +35,6 @@ pub enum Req {
     SetEpisodeFavorite(i64, bool),
     /// `set_title_watched_bulk(title, watched, season)`; `None` is the whole title.
     SetTitleWatchedBulk { title: i64, watched: bool, season: Option<i64> },
-    /// The title-level "Watched" flag only (episodes untouched).
-    SetTitleFlag(i64, bool),
     HideContinue(i64),
     Rescan,
     Settings,
@@ -377,7 +375,6 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
                 Req::SetEpisodesWatched(ids, on) => ids.iter().try_for_each(|id| lib.set_episode_watched(*id, on)),
                 Req::SetEpisodeFavorite(id, on) => lib.set_episode_favorite(id, on),
                 Req::SetTitleWatchedBulk { title, watched, season } => lib.set_title_watched_bulk(title, watched, season),
-                Req::SetTitleFlag(id, on) => lib.set_title_flag_watched(id, on),
                 Req::HideContinue(id) => lib.hide_continue(id),
                 Req::Rescan => {
                     lib.rescan();

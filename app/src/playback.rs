@@ -588,8 +588,9 @@ impl Play {
         if d < 120.0 {
             return None;
         }
+        let lead = up_next_lead(&self.snap.chapters, d);
         let left = d - self.time();
-        (left <= UP_NEXT_LEAD).then(|| (1.0 - left / UP_NEXT_LEAD).clamp(0.0, 1.0) as f32)
+        (left <= lead).then(|| (1.0 - left / lead).clamp(0.0, 1.0) as f32)
     }
 
     /// Seconds until the up-next card plays the next episode.
@@ -643,7 +644,9 @@ pub fn intro_window(chapters: &[anime_mpv::Chapter], duration: f64) -> Option<(f
 }
 
 /// Where the ending song starts, from the file's chapters: one named ED / Ending / Credits /
-/// Outro starting in the episode's last 40 %. The episode counts as watched from there.
+/// Outro starting in the episode's last 40 %; else, when no chapter has a name, the late
+/// chapter of a song's length (60–150 s) that only a short preview (≤ 90 s) follows, the one
+/// nearest a TV ending's 90 s. The episode counts as watched from there.
 pub fn ending_start(chapters: &[anime_mpv::Chapter], duration: f64) -> Option<f64> {
     if duration < 300.0 {
         return None;
@@ -651,12 +654,40 @@ pub fn ending_start(chapters: &[anime_mpv::Chapter], duration: f64) -> Option<f6
     let is_ed = |t: &str| {
         let t = t.trim().to_lowercase();
         let t = t.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ' || c == '.');
-        matches!(t, "ed" | "ending" | "nced" | "nc ed" | "ed song" | "ending song" | "ending theme" | "credits" | "end credits" | "outro")
+        matches!(
+            t,
+            "ed" | "ending" | "nced" | "nc ed" | "ed song" | "ending song" | "ending theme" | "credits" | "end credits"
+                | "credits start" | "ending credits" | "closing credits" | "outro" | "эндинг"
+        )
     };
+    if let Some(c) = chapters.iter().find(|c| c.title.as_deref().is_some_and(is_ed) && c.time >= duration * 0.6 && c.time < duration) {
+        return Some(c.time);
+    }
+    let unnamed = |t: &str| {
+        let t = t.trim().to_lowercase();
+        let t = t.strip_prefix("chapter").unwrap_or(&t).trim().to_string();
+        t.chars().all(|c| c.is_ascii_digit() || ":. ".contains(c))
+    };
+    if chapters.len() < 2 || !chapters.iter().all(|c| c.title.as_deref().is_none_or(unnamed)) {
+        return None;
+    }
     chapters
         .iter()
-        .find(|c| c.title.as_deref().is_some_and(is_ed) && c.time >= duration * 0.6 && c.time < duration)
-        .map(|c| c.time)
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let end = chapters.get(i + 1).map_or(duration, |n| n.time).min(duration);
+            let (len, after) = (end - c.time, duration - end);
+            (c.time >= duration * 0.6 && (60.0..=150.0).contains(&len) && after <= 90.0).then_some((c.time, (len - 90.0).abs()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(at, _)| at)
+}
+
+/// How long before the file's end the up-next card comes up: from the ending song when the
+/// chapters mark one (a preview after it still plays; the card's Play now skips it), else the
+/// last `UP_NEXT_LEAD` seconds.
+pub fn up_next_lead(chapters: &[anime_mpv::Chapter], duration: f64) -> f64 {
+    ending_start(chapters, duration).map_or(UP_NEXT_LEAD, |at| (duration - at).max(UP_NEXT_LEAD))
 }
 
 /// Jump past the opening.
@@ -671,6 +702,61 @@ pub fn skip_intro(s: &mut App) {
     }
     note(s, "Intro skipped");
     poke(s);
+}
+
+#[cfg(test)]
+mod up_next_tests {
+    use super::{up_next_lead, UP_NEXT_LEAD};
+    use anime_mpv::Chapter;
+
+    fn ch(list: &[(&str, f64)]) -> Vec<Chapter> {
+        list.iter().map(|(t, at)| Chapter { title: Some(t.to_string()), time: *at }).collect()
+    }
+
+    #[test]
+    fn comes_up_with_the_ending_song_even_before_a_preview() {
+        let c = ch(&[("Opening", 0.0), ("Part A", 90.0), ("Part B", 700.0), ("Ending", 1300.0), ("Preview", 1390.0)]);
+        assert_eq!(up_next_lead(&c, 1420.0), 120.0);
+    }
+
+    #[test]
+    fn without_an_ending_chapter_it_is_the_last_seconds() {
+        let c = ch(&[("Chapter 1", 0.0), ("Chapter 2", 90.0)]);
+        assert_eq!(up_next_lead(&c, 1420.0), UP_NEXT_LEAD);
+        assert_eq!(up_next_lead(&[], 1420.0), UP_NEXT_LEAD);
+    }
+
+    #[test]
+    fn unnamed_chapters_find_the_ending_by_its_shape() {
+        use super::ending_start;
+        // a 90 s song, then a 16 s preview
+        let c = ch(&[("Chapter 01", 0.0), ("Chapter 02", 38.0), ("Chapter 03", 128.0), ("Chapter 04", 751.0), ("Chapter 05", 1316.0), ("Chapter 06", 1406.0)]);
+        assert_eq!(ending_start(&c, 1422.0), Some(1316.0));
+        // a finale's longer last chapter, running to the end
+        let c = ch(&[("Chapter 01", 0.0), ("Chapter 02", 18.0), ("Chapter 03", 108.0), ("Chapter 04", 766.0), ("Chapter 05", 1271.0)]);
+        assert_eq!(ending_start(&c, 1407.0), Some(1271.0));
+        // a preview and an extra after it: the song-length one nearest 90 s
+        let c = ch(&[("Chapter 01", 0.0), ("Chapter 04", 700.0), ("Chapter 05", 1316.0), ("Chapter 06", 1406.0), ("Chapter 07", 1422.0)]);
+        assert_eq!(ending_start(&c, 1482.0), Some(1316.0));
+        // timestamps for names count as unnamed
+        let c = ch(&[("00:00:00.000", 0.0), ("00:21:15.065", 1275.0), ("00:22:44.947", 1365.0)]);
+        assert_eq!(ending_start(&c, 1422.0), Some(1275.0));
+        // a film's long late chapters aren't an ending
+        let c = ch(&[("Chapter 1", 0.0), ("Chapter 9", 2300.0), ("Chapter 10", 2446.0)]);
+        assert_eq!(ending_start(&c, 2604.0), None);
+        // named chapters without an ending name aren't guessed at
+        let c = ch(&[("Opening", 0.0), ("Episode", 90.0), ("Scene", 1316.0), ("Preview", 1406.0)]);
+        assert_eq!(ending_start(&c, 1422.0), None);
+        // "Credits Start" is an ending
+        let c = ch(&[("Opening", 0.0), ("Credits Start", 1330.0), ("Credits End", 1420.0)]);
+        assert_eq!(ending_start(&c, 1420.0), Some(1330.0));
+    }
+
+    #[test]
+    fn never_shorter_than_the_usual_lead() {
+        let c = ch(&[("Opening", 0.0), ("Ending", 1410.0)]);
+        assert_eq!(up_next_lead(&c, 1420.0), UP_NEXT_LEAD);
+    }
 }
 
 #[cfg(test)]

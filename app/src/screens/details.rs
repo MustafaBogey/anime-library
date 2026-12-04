@@ -119,17 +119,22 @@ fn header(s: &App, id: i64, width: f32, reduced: bool) -> El {
             .on_hover_change(move |s: &mut App, on: bool, tx: &mut Tx| playback::hover_intent(s, ep, on, tx)));
     }
     actions = actions.child(chip("flag", if flag { "★  Watched" } else { "☆  Mark as watched" }, flag)
-        .help("The series' Watched flag — your call, not the episode counter's")
+        .help(if flag { "Mark the whole series unwatched, every episode with it" } else { "Mark the whole series watched, every episode with it" })
         .on_press(move |s: &mut App| {
+            // the series and its episodes together, so a show marked watched reads watched on
+            // every row (the store's refetch confirms it)
             let on = !flag;
             if let Some(d) = &mut s.detail {
                 d.t.watched = on;
+                for e in d.t.episodes.iter_mut() {
+                    e.watched = on;
+                }
             }
             if let Some(t) = s.titles.iter_mut().find(|t| t.id == id) {
                 t.watched = on;
             }
-            s.send(Req::SetTitleFlag(id, on));
-            s.toast(if on { "★  Marked as watched" } else { "Watched flag removed" });
+            s.send(Req::SetTitleWatchedBulk { title: id, watched: on, season: None });
+            s.toast(if on { "★  Marked as watched, every episode with it" } else { "↺  Marked unwatched" });
         }));
     if favs > 0 {
         let on = s.fav_only;

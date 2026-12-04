@@ -1405,7 +1405,19 @@ pub fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    // the series' last episode played to its very end: its finale, not the end card
+    // the series' last episode played to its very end: its finale, not the end card. A first
+    // finish queued it already (above); a series finished before (a rewatch, or one marked
+    // watched by hand) gets it now, every time its last episode ends
+    if s.screen == Screen::Player && s.finale.is_none() && s.play.end == Some(playback::End::Last) && s.play.failed.is_none() {
+        let from = match s.play.from {
+            Screen::Details(id) => Some(id),
+            _ => None,
+        };
+        if let Some(t) = s.watching.or(from).and_then(|id| s.title(id)).filter(|t| t.finished() && t.episodes > 0).cloned() {
+            start_finale(s, &t, None);
+            s.watching = None;
+        }
+    }
     if s.screen == Screen::Player && s.finale.is_some() && s.play.end == Some(playback::End::Last) {
         playback::leave(s, tx);
         changed = true;

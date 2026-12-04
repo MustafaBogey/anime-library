@@ -569,7 +569,10 @@ impl Library {
                     MAX(e.last_played_at) AS last_played_at,
                     t.art_path, t.banner_path,
                     SUM(CASE WHEN e.missing = 0 AND e.season > 0 THEN 1 ELSE 0 END) AS main_total,
-                    SUM(CASE WHEN e.missing = 0 AND e.season > 0 THEN e.watched ELSE 0 END) AS main_watched
+                    SUM(CASE WHEN e.missing = 0 AND e.season > 0 THEN e.watched ELSE 0 END) AS main_watched,
+                    EXISTS (SELECT 1 FROM online_season_map m WHERE m.title_id = t.id AND (m.airing = 1 OR m.count_airing = 1))
+                      OR EXISTS (SELECT 1 FROM online_title_state o WHERE o.title_id = t.id AND o.count_airing = 1) AS airing,
+                    t.celebrated_at
              FROM titles t LEFT JOIN episodes e ON e.title_id = t.id
              GROUP BY t.id ORDER BY t.name COLLATE NOCASE",
         )?;
@@ -587,6 +590,8 @@ impl Library {
                     r.get::<_, Option<String>>(8)?,
                     r.get::<_, Option<i64>>(9)?.unwrap_or(0),
                     r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
+                    r.get::<_, Option<i64>>(12)?,
                 ))
             })?
             .flatten()
@@ -594,7 +599,7 @@ impl Library {
         drop(stmt);
         let titles = rows
             .into_iter()
-            .map(|(id, name, watched, total, watched_n, fav, last, art, banner, main_total, main_watched)| {
+            .map(|(id, name, watched, total, watched_n, fav, last, art, banner, main_total, main_watched, airing, celebrated_at)| {
                 let progress_pct = if total > 0 {
                     (100 * watched_n / total).min(100)
                 } else {
@@ -617,6 +622,8 @@ impl Library {
                     main_watched,
                     progress_pct,
                     last_played_at: last,
+                    airing,
+                    celebrated_at,
                 }
             })
             .collect();
@@ -1361,6 +1368,10 @@ impl Library {
                 )?,
             };
         }
+        if !watched && season.is_none() {
+            // the whole series reset: a fresh start, so finishing it again earns its finale again
+            conn.execute("UPDATE titles SET celebrated_at = NULL WHERE id = ?1", [title_id])?;
+        }
         let remaining: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM episodes WHERE watched = 0 AND missing = 0 AND title_id = ?1",
@@ -1374,6 +1385,18 @@ impl Library {
         )?;
         self.emit(CoreEvent::TitleChanged { title_id });
         self.emit(CoreEvent::ContinueChanged);
+        Ok(())
+    }
+
+    /// Remember that the title's series-complete finale played, at `episodes` episodes: it
+    /// plays once per title, again only after a whole-series reset or once the title has grown
+    /// (a new season) and is finished again. No event: the app keeps its own copy in step.
+    pub fn set_celebrated(&self, title_id: i64, episodes: i64) -> Result<()> {
+        let conn = self.db().conn()?;
+        conn.execute(
+            "UPDATE titles SET celebrated_at = ?1 WHERE id = ?2",
+            rusqlite::params![episodes, title_id],
+        )?;
         Ok(())
     }
 

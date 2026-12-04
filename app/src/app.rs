@@ -142,6 +142,10 @@ pub struct Title {
     /// The title-level "Watched" flag (what the Watched wall lists).
     pub watched: bool,
     pub favorites: i64,
+    /// A season of it is still airing (AniList, as last checked).
+    pub airing: bool,
+    /// The episode count its finale played at (`None`: never, or reset since).
+    pub celebrated_at: Option<i64>,
 }
 
 impl Title {
@@ -158,6 +162,13 @@ impl Title {
     /// The episodes finishing it took.
     pub fn finale_count(&self) -> i64 {
         if self.main_n > 0 { self.main_n } else { self.episodes }
+    }
+
+    /// Its finale is due: finished, not still airing, and not celebrated yet at this size. A
+    /// show celebrates once; again only after "Mark unwatched" resets it, or a new season grows
+    /// it and that is finished too.
+    pub fn celebration_due(&self) -> bool {
+        self.finished() && self.episodes > 0 && !self.airing && self.celebrated_at.is_none_or(|n| self.finale_count() > n)
     }
 }
 
@@ -480,6 +491,17 @@ const FINALE_DELAY: f64 = 0.7;
 
 /// Queues `t`'s finale (from `start` on the clock, else a beat after the player closes) and
 /// loads its poster.
+/// A real finish's finale: queued, and remembered so it plays once per show.
+fn celebrate(s: &mut App, t: &Title) {
+    let n = t.finale_count();
+    if let Some(x) = s.titles.iter_mut().find(|x| x.id == t.id) {
+        x.celebrated_at = Some(n);
+    }
+    s.send(Req::SetCelebrated { title: t.id, episodes: n });
+    start_finale(s, t, None);
+    s.watching = None;
+}
+
 fn start_finale(s: &mut App, t: &Title, start: Option<f64>) {
     s.finale = Some(Finale { title: t.id, name: t.name.clone(), episodes: t.finale_count(), start, t: -1.0, offered: None, tucked: false });
     if let Some(cache) = &s.cache {
@@ -1073,16 +1095,17 @@ pub fn apply(s: &mut App, results: Vec<Resp>) -> bool {
                         main_watched: t.main_watched,
                         watched: t.watched,
                         favorites: t.favorite_count,
+                        airing: t.airing,
+                        celebrated_at: t.celebrated_at,
                     })
                     .collect();
                 s.titles_rev += 1;
                 // the show being watched just turned fully watched: its finale
-                let finished = s.watching.and_then(|w| s.title(w)).filter(|t| t.finished() && t.episodes > 0).cloned();
+                let finished = s.watching.and_then(|w| s.title(w)).filter(|t| t.celebration_due()).cloned();
                 if was_done == Some(false)
                     && let Some(t) = finished
                 {
-                    start_finale(s, &t, None);
-                    s.watching = None;
+                    celebrate(s, &t);
                 }
                 for t in &s.titles {
                     s.lifts.entry(t.id).or_insert_with(|| Live::new(1.0));
@@ -1406,16 +1429,15 @@ pub fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     // the series' last episode played to its very end: its finale, not the end card. A first
-    // finish queued it already (above); a series finished before (a rewatch, or one marked
-    // watched by hand) gets it now, every time its last episode ends
+    // finish queued it already (above); a series finished before but never celebrated (one
+    // marked watched by hand) gets it now. Once per show: a rewatch ends on the end card
     if s.screen == Screen::Player && s.finale.is_none() && s.play.end == Some(playback::End::Last) && s.play.failed.is_none() {
         let from = match s.play.from {
             Screen::Details(id) => Some(id),
             _ => None,
         };
-        if let Some(t) = s.watching.or(from).and_then(|id| s.title(id)).filter(|t| t.finished() && t.episodes > 0).cloned() {
-            start_finale(s, &t, None);
-            s.watching = None;
+        if let Some(t) = s.watching.or(from).and_then(|id| s.title(id)).filter(|t| t.celebration_due()).cloned() {
+            celebrate(s, &t);
         }
     }
     if s.screen == Screen::Player && s.finale.is_some() && s.play.end == Some(playback::End::Last) {

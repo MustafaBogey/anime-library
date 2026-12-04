@@ -57,6 +57,11 @@ pub struct TitleCard {
     pub main_watched: i64,
     pub progress_pct: i64,
     pub last_played_at: Option<String>,
+    /// AniList says a season of it is still airing (as of its last online check).
+    pub airing: bool,
+    /// The episode count it had when its series-complete finale played (`None`: never, or
+    /// reset since).
+    pub celebrated_at: Option<i64>,
 }
 
 /// Scan summary embedded in the library response (`ScanInfo`).

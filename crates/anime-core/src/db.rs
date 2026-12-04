@@ -251,6 +251,9 @@ impl Db {
         // anime-core: the AniList entry the user pinned ("Fix this show"); when set it is the
         // title's match, whatever the name searches to or where the poster came from
         add("anilist_pin", "ALTER TABLE titles ADD COLUMN anilist_pin INTEGER")?;
+        // anime-core: the series-complete finale played for it, at this many episodes
+        // (`set_celebrated`); a whole-series reset clears it
+        add("celebrated_at", "ALTER TABLE titles ADD COLUMN celebrated_at INTEGER")?;
         // anime-core: the season the user set for a folder inside a title ("Fix this show"):
         // `folder` is the lower-case path relative to the title folder, '/'-separated; season 0
         // is specials. Keyed by the title's path key, so a re-created title keeps it.

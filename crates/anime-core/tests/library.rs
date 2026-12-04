@@ -353,6 +353,17 @@ fn watched_favorite_and_bulk_commands() {
     assert!(!t.watched && t.episodes.iter().all(|e| !e.watched));
     assert!(f.lib.set_title_watched_bulk(424_242, true, None).is_err());
 
+    // the finale's memory: kept through a season's reset, cleared by the whole series'
+    let celebrated = |f: &Fixture| f.lib.get_library().unwrap().titles.into_iter().find(|t| t.id == beta).unwrap().celebrated_at;
+    assert_eq!(celebrated(&f), None);
+    f.lib.set_celebrated(beta, 3).unwrap();
+    assert_eq!(celebrated(&f), Some(3));
+    f.lib.set_title_watched_bulk(beta, false, Some(2)).unwrap();
+    assert_eq!(celebrated(&f), Some(3), "a season's reset keeps it");
+    f.lib.set_title_watched_bulk(beta, false, None).unwrap();
+    assert_eq!(celebrated(&f), None, "a whole-series reset is a fresh start");
+    assert!(!f.lib.get_library().unwrap().titles.iter().any(|t| t.airing), "nothing airing without online data");
+
     f.lib.set_title_flag_watched(beta, true).unwrap();
     let t = f.lib.get_title(beta).unwrap();
     assert!(

@@ -23,7 +23,10 @@ $dist = Join-Path $root "dist\AnimeRune"
 # that folder) keeps the user folder out of paths that dependencies bake in with env!().
 $env:CARGO_TARGET_DIR = Join-Path $app "target\package"
 $env:CARGO_HOME = Join-Path $app "target\package\cargo-home"
-$env:RUSTFLAGS = "--remap-path-prefix=$HOME=~ --remap-path-prefix=$root=anime-library"
+# CARGO_ENCODED_RUSTFLAGS separates flags with 0x1F, so a path with a space stays one flag
+$env:RUSTFLAGS = $null
+# and no symbol table: its names (build folders among them) escape the remap
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=~" + [char]0x1F + "--remap-path-prefix=$root=anime-library" + [char]0x1F + "-Cstrip=symbols"
 
 if (-not $NoBuild) {
     Push-Location $app

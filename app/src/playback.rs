@@ -1711,6 +1711,13 @@ fn on_event(s: &mut App, player: &Player, load: u64, e: Event) -> bool {
             if std::env::var_os("ANIMERUNE_DEBUG").is_some() {
                 eprintln!("[player] {m}");
             }
+            // mpv refused the load itself (not some later command): no file is coming, so the
+            // spinner gives way to the error instead of waiting forever
+            if current && p.active && p.load.is_some() && p.awaiting == Some(load) && m.starts_with("loadfile ") {
+                p.failed = Some("mpv couldn't open the file".into());
+                p.awaiting = None;
+                return true;
+            }
             false
         }
         _ => false,

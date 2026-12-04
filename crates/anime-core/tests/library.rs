@@ -309,7 +309,16 @@ fn watched_favorite_and_bulk_commands() {
     assert!(evs.contains(&CoreEvent::TitleChanged { title_id: alpha }));
     assert!(evs.contains(&CoreEvent::ContinueChanged));
 
-    // unwatching an episode resets its position but leaves the title flag
+    // a bulk change undone: every episode back as it was, watched times and positions too
+    f.exec(&format!("UPDATE episodes SET position_ms = 61000 WHERE id = {}", eps[1]));
+    let before = f.lib.watch_snapshot(alpha).unwrap();
+    f.lib.set_title_watched_bulk(alpha, false, None).unwrap();
+    assert!(f.lib.get_title(alpha).unwrap().episodes.iter().all(|e| !e.watched && e.position_ms == 0));
+    f.lib.restore_watch(&before).unwrap();
+    assert_eq!(f.lib.watch_snapshot(alpha).unwrap(), before);
+    f.exec(&format!("UPDATE episodes SET position_ms = 0 WHERE id = {}", eps[1]));
+
+    // unwatching an episode resets its position and takes the title off the Watched wall
     f.exec(&format!(
         "UPDATE episodes SET position_ms = 50000 WHERE id = {}",
         eps[0]
@@ -318,6 +327,14 @@ fn watched_favorite_and_bulk_commands() {
     let t = f.lib.get_title(alpha).unwrap();
     assert!(!t.episodes[0].watched);
     assert_eq!(t.episodes[0].position_ms, 0);
+    assert!(!t.watched, "an episode left to watch: the title isn't watched");
+
+    // a deleted watched episode counts neither as watched nor in the total
+    f.lib.set_episode_watched(eps[0], true).unwrap();
+    f.exec(&format!("UPDATE episodes SET missing = 1 WHERE id = {}", eps[0]));
+    let card = f.lib.get_library().unwrap().titles.into_iter().find(|c| c.id == alpha).unwrap();
+    assert_eq!((card.episodes_watched, card.episodes_total), (2, 2));
+    f.exec(&format!("UPDATE episodes SET missing = 0 WHERE id = {}", eps[0]));
 
     f.lib.set_episode_favorite(eps[1], true).unwrap();
     let card = f

@@ -14,7 +14,7 @@
 
 use anime_core::{
     AppInfo, ContinueItem, CoreEvent, Error as CoreError, FolderSeason, Library, LibraryView, LoadedEpisode, MatchCandidate,
-    OpenOptions, PlaybackSession, PlaylistEntry, ScanStatusInfo, Settings, SettingsPatch, TitleDetail,
+    OpenOptions, PlaybackSession, PlaylistEntry, ScanStatusInfo, Settings, SettingsPatch, TitleDetail, WatchSnapshot,
 };
 use rune::Waker;
 use std::path::PathBuf;
@@ -34,7 +34,10 @@ pub enum Req {
     SetEpisodesWatched(Vec<i64>, bool),
     SetEpisodeFavorite(i64, bool),
     /// `set_title_watched_bulk(title, watched, season)`; `None` is the whole title.
-    SetTitleWatchedBulk { title: i64, watched: bool, season: Option<i64> },
+    /// Mark a title's episodes (a season, or all) watched or not: answered with `Resp::Undoable`.
+    BulkWatched { title: i64, watched: bool, season: Option<i64>, text: String },
+    /// Undo a bulk change.
+    RestoreWatch(WatchSnapshot),
     /// The title's finale played, at this many episodes.
     SetCelebrated { title: i64, episodes: i64 },
     HideContinue(i64),
@@ -129,6 +132,8 @@ pub enum Resp {
     Diagnostics(String),
     /// A confirmation for the toast line.
     Done(String),
+    /// A bulk change done: its toast offers Undo, which puts this back.
+    Undoable { text: String, snap: WatchSnapshot },
     Error(String),
     /// The library couldn't open at all (the lock file is held, or the data dir is unusable).
     Fatal(String),
@@ -376,7 +381,12 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
                 Req::SetEpisodeWatched(id, on) => lib.set_episode_watched(id, on),
                 Req::SetEpisodesWatched(ids, on) => ids.iter().try_for_each(|id| lib.set_episode_watched(*id, on)),
                 Req::SetEpisodeFavorite(id, on) => lib.set_episode_favorite(id, on),
-                Req::SetTitleWatchedBulk { title, watched, season } => lib.set_title_watched_bulk(title, watched, season),
+                Req::BulkWatched { title, watched, season, text } => lib.watch_snapshot(title).and_then(|snap| {
+                    lib.set_title_watched_bulk(title, watched, season)?;
+                    push(Resp::Undoable { text, snap });
+                    Ok(())
+                }),
+                Req::RestoreWatch(snap) => lib.restore_watch(&snap).map(|_| push(Resp::Done("↺  Put back as it was".into()))),
                 Req::SetCelebrated { title, episodes } => lib.set_celebrated(title, episodes),
                 Req::HideContinue(id) => lib.hide_continue(id),
                 Req::Rescan => {
@@ -417,9 +427,12 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
                     want_match |= fix_title == Some(id);
                     push(Resp::Done("Pin removed — matching by the folder name again".into()));
                 }),
-                Req::SetFolderSeason { title, folder, season } => lib.set_folder_season(title, &folder, season).map(|_| {
+                Req::SetFolderSeason { title, folder, season } => {
+                    // a failure too: the panel showed the choice ahead, and the fresh list
+                    // puts back what is really set (and clears "rescanning…")
                     want_folders |= fix_title == Some(title);
-                }),
+                    lib.set_folder_season(title, &folder, season)
+                }
                 Req::ArtBackfill => lib.art_backfill(true).map(|_| push(Resp::Done("Cover art fetch queued".into()))),
                 Req::AppInfo => { push(Resp::AppInfo(lib.get_app_info())); Ok(()) }
                 Req::Diagnostics => match lib.get_status() {

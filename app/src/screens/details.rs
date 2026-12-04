@@ -133,8 +133,8 @@ fn header(s: &App, id: i64, width: f32, reduced: bool) -> El {
             if let Some(t) = s.titles.iter_mut().find(|t| t.id == id) {
                 t.watched = on;
             }
-            s.send(Req::SetTitleWatchedBulk { title: id, watched: on, season: None });
-            s.toast(if on { "★  Marked as watched, every episode with it" } else { "↺  Marked unwatched" });
+            let text = if on { "★  Marked as watched, every episode with it" } else { "↺  Marked unwatched, every episode with it" };
+            s.send(Req::BulkWatched { title: id, watched: on, season: None, text: text.into() });
         }));
     if favs > 0 {
         let on = s.fav_only;
@@ -547,11 +547,15 @@ fn bulk_menu(s: &App, id: i64) -> El {
     };
     let tab = if scoped { s.tab } else { None };
     let oped_ids: Vec<i64> = d.t.episodes.iter().filter(|e| app::is_oped(e)).map(|e| e.id).collect();
-    let mark = move |s: &mut App, watched: bool| {
+    // a season or the whole show answers with an Undo toast; the OP/ED tab is a plain toast
+    let mark = move |s: &mut App, watched: bool, text: String| {
         match tab {
-            Some(Tab::OpEd) => s.send(Req::SetEpisodesWatched(oped_ids.clone(), watched)),
-            Some(Tab::Season(n)) => s.send(Req::SetTitleWatchedBulk { title: id, watched, season: Some(n) }),
-            None => s.send(Req::SetTitleWatchedBulk { title: id, watched, season: None }),
+            Some(Tab::OpEd) => {
+                s.send(Req::SetEpisodesWatched(oped_ids.clone(), watched));
+                s.toast(text);
+            }
+            Some(Tab::Season(n)) => s.send(Req::BulkWatched { title: id, watched, season: Some(n), text }),
+            None => s.send(Req::BulkWatched { title: id, watched, season: None, text }),
         }
     };
     let (m1, m2) = (mark.clone(), mark);
@@ -567,24 +571,20 @@ fn bulk_menu(s: &App, id: i64) -> El {
         .motion(motion::SNAPPY)
         .child(text(scope.to_uppercase()).font(th::kicker()).color(th::violet_hi()).px(14.0).py(8.0).truncate())
         .child(menu_item("bulk-watched", format!("✓   Mark {} watched", short(&scope)), move |s| {
-            m1(s, true);
-            s.toast(format!("✓  {} marked watched", scope2));
+            m1(s, true, format!("✓  {} marked watched", scope2));
         }))
         .child(menu_item("bulk-unwatched", format!("↺   Mark {} unwatched", short(&scope)), {
             let scope = scope.clone();
             move |s| {
-                m2(s, false);
-                s.toast(format!("↺  {} reset", scope));
+                m2(s, false, format!("↺  {} reset", scope));
             }
         }))
         .child(el().w_full().h(1.0).my(6.0).fill(th::line()))
         .child(menu_item("bulk-all-watched", "✓   Mark the whole series watched".into(), move |s| {
-            s.send(Req::SetTitleWatchedBulk { title: id, watched: true, season: None });
-            s.toast("✓  Whole series marked watched");
+            s.send(Req::BulkWatched { title: id, watched: true, season: None, text: "✓  Whole series marked watched".into() });
         }))
         .child(menu_item("bulk-all-reset", "↺   Reset the whole series".into(), move |s| {
-            s.send(Req::SetTitleWatchedBulk { title: id, watched: false, season: None });
-            s.toast("↺  Whole series reset");
+            s.send(Req::BulkWatched { title: id, watched: false, season: None, text: "↺  Whole series reset".into() });
         }))
 }
 

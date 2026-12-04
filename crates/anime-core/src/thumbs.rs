@@ -38,9 +38,12 @@ pub fn resolve_binaries(ffmpeg_dir: Option<&Path>) -> (Option<PathBuf>, Option<P
         candidates.push(base.join(&ffmpeg));
         candidates.push(base.join(&ffprobe));
     }
-    let project_bin = PathBuf::from("bin");
-    candidates.push(project_bin.join(&ffmpeg));
-    candidates.push(project_bin.join(&ffprobe));
+    if cfg!(debug_assertions) {
+        // a dev build run from the checkout; a release never trusts its working directory
+        let project_bin = PathBuf::from("bin");
+        candidates.push(project_bin.join(&ffmpeg));
+        candidates.push(project_bin.join(&ffprobe));
+    }
     let find = |name: &str, idx: usize| -> Option<PathBuf> {
         for cand in candidates.iter().skip(idx).step_by(2) {
             if cand.exists() {
@@ -265,14 +268,17 @@ impl ThumbnailWorker {
             .unwrap_or(false);
         let sql = if covers_only {
             "SELECT id, target_type, target_id, job_type, attempts FROM thumb_jobs
-             WHERE status = 'pending' AND job_type = 'cover' ORDER BY id LIMIT 1"
+             WHERE status = 'pending' AND job_type = 'cover' AND {RETRY_DUE} ORDER BY id LIMIT 1"
         } else {
             "SELECT id, target_type, target_id, job_type, attempts FROM thumb_jobs
-             WHERE status = 'pending'
+             WHERE status = 'pending' AND {RETRY_DUE}
              ORDER BY CASE WHEN job_type = 'cover' THEN 0 ELSE 1 END, id LIMIT 1"
         };
+        // a failed job waits a minute per attempt: a cover claimed before its title's episodes
+        // were written, say, would otherwise burn its attempts within milliseconds
+        let sql = sql.replace("{RETRY_DUE}", "(attempts = 0 OR updated_at <= datetime('now', printf('-%d seconds', attempts * 60)))");
         let row = conn
-            .query_row(sql, [], |r| {
+            .query_row(&sql, [], |r| {
                 Ok(Job {
                     id: r.get(0)?,
                     target_type: r.get(1)?,
@@ -558,8 +564,7 @@ impl ThumbnailWorker {
             "-0:V".into(),
             "-frames:v".into(),
             "1".into(),
-            "-c".into(),
-            "copy".into(),
+            // encoded, not stream-copied: the cover is a JPEG or PNG and `out` may be .webp
             out.to_string_lossy().into_owned(),
         ]);
         let mut ok = attached.0 && out.exists();
@@ -576,7 +581,9 @@ impl ThumbnailWorker {
         }
         if ok {
             let _ = conn.execute(
-                "UPDATE titles SET art_path = ?1 WHERE id = ?2",
+                // a video-frame cover is the fallback: never over AniList / Kitsu art that
+                // arrived while this job waited (or failed and was retried)
+                "UPDATE titles SET art_path = ?1 WHERE id = ?2 AND coalesce(art_source, '') NOT IN ('anilist', 'kitsu')",
                 rusqlite::params![format!("title/{}", out.file_name().unwrap().to_string_lossy()), job.target_id],
             );
             return (true, String::new());
@@ -744,11 +751,16 @@ mod tests {
         conn.execute_batch("DROP TRIGGER no_amnesty").unwrap();
         w.cycle().unwrap();
         assert!(w.amnesty_done.load(Ordering::SeqCst));
-        let attempts: i64 = conn
-            .query_row("SELECT attempts FROM thumb_jobs", [], |r| r.get(0))
-            .unwrap();
-        // the amnesty reset it to 0, then the worker retried it to exhaustion
-        assert_eq!(attempts, MAX_ATTEMPTS);
+        let state = || -> (String, i64) {
+            conn.query_row("SELECT status, attempts FROM thumb_jobs", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        // the amnesty reset it to 0 and the worker tried it once; the retry waits its minute
+        assert_eq!(state(), ("pending".to_string(), 1));
+        w.cycle().unwrap();
+        assert_eq!(state(), ("pending".to_string(), 1), "no retry before the backoff");
+        conn.execute_batch("UPDATE thumb_jobs SET updated_at = datetime('now', '-61 seconds')").unwrap();
+        w.cycle().unwrap();
+        assert_eq!(state().1, 2, "retried once the minute passed");
         drop(conn);
         let _ = std::fs::remove_dir_all(root);
     }

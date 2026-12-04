@@ -120,7 +120,7 @@ fn fetch(mal: i64, ep: i64, length: Option<f64>) -> Result<Option<OnlineIntro>, 
     if !status.is_success() {
         return Err(format!("AniSkip answered {status}"));
     }
-    let body: Value = resp.json().map_err(|e| e.to_string())?;
+    let body: Value = crate::artfinder::json_capped(resp)?;
     Ok(parse(&body))
 }
 

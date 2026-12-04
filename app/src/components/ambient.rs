@@ -3,7 +3,7 @@
 use crate::app::{App, Screen};
 use crate::theme as th;
 use rune::tok::motion;
-use rune::{Color, El, SurfaceFit, Transition, col, el, row, text};
+use rune::{Color, Cursor, El, SurfaceFit, Transition, col, el, row, text};
 use std::f32::consts::{FRAC_PI_2, PI};
 
 /// The current art, blurred huge behind the page and fading into midnight, with violet and
@@ -249,11 +249,28 @@ fn comet(color: Color) -> El {
         .child(el().size(8.0, 8.0).radius(4.0).fill(Color::WHITE).shadow(0.0, 12.0, color).box_shadow(rune::Shadow { blur: 22.0, color: color.alpha(0.8), ..Default::default() }))
 }
 
-/// Glass pills that spring up from the bottom edge.
+/// The violet Undo pill at the end of a bulk change's toast.
+fn undo_button(id: u64) -> El {
+    let b = row().key(format!("toast-undo-{id}")).h(34.0).pl(13.0).pr(16.0).gap(7.0).items_center().radius(17.0)
+        .linear_gradient(FRAC_PI_2, [(0.0, th::violet()), (1.0, th::violet_lit())])
+        .shadow(0.0, 18.0, th::violet().alpha(0.55))
+        .hover(Color::WHITE.alpha(0.1)).press(Color::BLACK.alpha(0.1))
+        .press_scale(0.94).motion(motion::SNAPPY).cursor(Cursor::Pointer)
+        .focusable(true).role("button").label("Undo").help("Put every episode back as it was")
+        .on_press(move |s: &mut App| s.undo_toast(id))
+        .child(text("↺").font(th::ui(14.0, 700.0)).color(Color::WHITE))
+        .child(text("Undo").font(th::ui(13.5, 650.0)).color(Color::WHITE));
+    th::ring(b, 3.0)
+}
+
+/// Glass pills that spring up from the bottom edge. A bulk change's pill ends in an Undo
+/// button; every other pill lets the pointer through to the page.
 pub fn toasts(s: &App) -> El {
     let stack = col().key("toasts").gap(10.0).items_center().children(s.toasts.iter().map(|t| {
         let accent = if t.error { th::rose() } else { th::violet_hi() };
-        row().key(format!("toast-{}", t.id)).h(48.0).pl(18.0).pr(24.0).gap(12.0).items_center().radius(24.0)
+        let undo = t.undo.is_some();
+        let mut pill = row().key(format!("toast-{}", t.id)).h(if undo { 52.0 } else { 48.0 }).pl(18.0).pr(if undo { 9.0 } else { 24.0 })
+            .gap(12.0).items_center().radius(if undo { 26.0 } else { 24.0 })
             .fill(th::surface_hi().alpha(0.92)).backdrop_blur(20.0)
             .border(1.0, accent.alpha(0.45))
             .shadow(16.0, 44.0, Color::BLACK.alpha(0.5))
@@ -262,10 +279,18 @@ pub fn toasts(s: &App) -> El {
             .transition(Transition::offset(0.0, 28.0).combined(Transition::scale(0.92)))
             .motion(motion::POP)
             .child(comet(accent))
-            .child(text(t.text.clone()).font(th::ui(13.5, 600.0)).color(th::text()).truncate().max_w(620.0))
+            .child(text(t.text.clone()).font(th::ui(13.5, 600.0)).color(th::text()).truncate().max_w(560.0));
+        if undo {
+            pill = pill
+                .child(el().w(1.0).h(22.0).ml(4.0).fill(Color::WHITE.alpha(0.12)))
+                .child(undo_button(t.id));
+        } else {
+            pill = pill.inert();
+        }
+        pill
     }));
     // pinned to the bottom edge, only as tall as its pills, so it never sits over the page
-    col().pin(Some(0.0), None, Some(0.0), Some(34.0)).items_center().child(stack).inert()
+    col().pin(Some(0.0), None, Some(0.0), Some(34.0)).items_center().child(stack)
 }
 
 #[cfg(test)]

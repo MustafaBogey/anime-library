@@ -297,6 +297,8 @@ pub struct ParseResult {
 
 impl ParseResult {
     pub fn new(season: u32, episode_number: f64, episode_end: Option<f64>, confidence: &'static str) -> Self {
+        // a range must go up: "12-08" or a date's "10-08" is the first number alone
+        let episode_end = episode_end.filter(|e| *e > episode_number);
         Self { season, episode_number, episode_end, confidence, kind: None }
     }
 }
@@ -830,6 +832,8 @@ mod tests {
         ("[Lumen] Tabiji no Elsira - 11 (1080p) [B300F3A2].mkv", 11.0, 1, None),
         ("Title Name - 11v2.mkv", 11.0, 1, None),
         ("Title Name - 05-06.mkv", 5.0, 1, Some(6.0)),
+        // a range that goes down is no range: the first number alone, never an empty span
+        ("Title Name - 12-08.mkv", 12.0, 1, None),
         ("Morinaka 11 [1080p].mkv", 11.0, 1, None),
         ("[Group] Waiting Behind the Bakery with You - 01 [1080p].mkv", 1.0, 1, None),
         ("[Kumo-Subs] Silver-Moon Frontier - 02 [1080p][Multiple Subtitle][E8D2F2A4].mkv", 2.0, 1, None),

@@ -233,7 +233,11 @@ impl Gpu {
             let version = string(GL_VERSION);
 
             let wgl_extensions: GetExtensionsString = need(c"wglGetExtensionsStringARB")?;
-            let wgl = CStr::from_ptr(wgl_extensions(p.dc)).to_string_lossy().into_owned();
+            let ext = wgl_extensions(p.dc);
+            if ext.is_null() {
+                return Err(format!("{renderer} lists no WGL extensions"));
+            }
+            let wgl = CStr::from_ptr(ext).to_string_lossy().into_owned();
             if !wgl.split(' ').any(|e| e == "WGL_NV_DX_interop2") {
                 return Err(format!("{renderer} has no WGL_NV_DX_interop2"));
             }

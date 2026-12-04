@@ -225,6 +225,16 @@ impl Scanner {
         ok.into_iter()
             .map(PathBuf::from)
             .filter(|r| r.is_dir())
+            // an empty library folder is most likely a drive or share not mounted (Linux leaves
+            // the mount point behind): scanning it would mark every episode missing and prune
+            // every title under it, watch history and all
+            .filter(|r| {
+                let any = std::fs::read_dir(r).is_ok_and(|mut d| d.next().is_some());
+                if !any {
+                    self.note_walk_error(r, "skipped: empty (a drive or share not mounted?)");
+                }
+                any
+            })
             .collect()
     }
 
@@ -291,6 +301,34 @@ impl Scanner {
         };
         if due {
             self.events.emit(progress);
+        }
+    }
+
+    /// A folder entry's name, or `None` (noted as a walk error) when it isn't valid Unicode: such
+    /// a name (an old Shift-JIS file on Linux) couldn't be stored and found again.
+    fn entry_name(&self, ent: &std::fs::DirEntry) -> Option<String> {
+        let name = ent.file_name();
+        let s = name.to_str().map(str::to_string);
+        if s.is_none() {
+            self.note_walk_error(&ent.path(), "skipped: its name isn't valid Unicode, so it can't be stored and found again");
+        }
+        s
+    }
+
+    /// [`scan_title`](Self::scan_title) for the walk: one folder's failure is noted and the walk
+    /// goes on with the next (a stop still ends it).
+    fn scan_title_or_note(
+        &self,
+        folder: &Path,
+        absorb: Option<Vec<String>>,
+        labels: Option<HashMap<String, String>>,
+    ) -> Result<(), String> {
+        match self.scan_title(folder, absorb, labels) {
+            Err(e) if e != STOPPED => {
+                self.note_walk_error(folder, &e);
+                Ok(())
+            }
+            r => r,
         }
     }
 
@@ -366,6 +404,10 @@ impl Scanner {
                 let result = (|| {
                     let existing = self.safe_roots();
                     self.scan_roots(&existing)?;
+                    // a drive or share that dropped out during the walk: nothing under it is
+                    // judged missing, or pruned, on this pass
+                    let still = self.safe_roots();
+                    let existing: Vec<PathBuf> = existing.into_iter().filter(|r| still.contains(r)).collect();
                     self.flag_missing(&existing);
                     self.carry_moved_state();
                     self.prune_stale_titles(&existing);
@@ -407,6 +449,8 @@ impl Scanner {
                     if is_grouping_folder_name(&base) || is_year_folder(&base) {
                         let roots = self.safe_roots();
                         self.scan_roots(&roots)?;
+                        let still = self.safe_roots();
+                        let roots: Vec<PathBuf> = roots.into_iter().filter(|r| still.contains(r)).collect();
                         self.flag_missing(&roots);
                         self.carry_moved_state();
                         self.prune_stale_titles(&roots);
@@ -443,6 +487,8 @@ impl Scanner {
             .map(|r| normalize_path(r))
             .collect();
         let mut stack = vec![root.to_path_buf()];
+        // the folders reached through a symlink or junction, resolved: each is walked once
+        let mut seen: HashSet<PathBuf> = std::fs::canonicalize(root).into_iter().collect();
         while let Some(dir) = stack.pop() {
             if self.stopping() {
                 return Err(STOPPED.into());
@@ -462,10 +508,14 @@ impl Scanner {
             let mut files: Vec<String> = Vec::new();
             let mut dirnames: Vec<String> = Vec::new();
             for ent in entries.flatten() {
-                let name = ent.file_name().to_string_lossy().into_owned();
-                match ent.file_type() {
-                    Ok(ft) if ft.is_dir() => dirnames.push(name),
-                    Ok(ft) if ft.is_file() => files.push(name),
+                let Some(name) = self.entry_name(&ent) else { continue };
+                match entry_type(&ent) {
+                    Some((ft, linked)) if ft.is_dir() => {
+                        if !linked || first_visit(&mut seen, &ent.path()) {
+                            dirnames.push(name);
+                        }
+                    }
+                    Some((ft, _)) if ft.is_file() => files.push(name),
                     _ => {}
                 }
             }
@@ -516,7 +566,7 @@ impl Scanner {
                     if family || all_seasonish || consensus {
                         let absorb: Vec<String> =
                             seasonish.iter().chain(others.iter()).cloned().collect();
-                        self.scan_title(&dir, Some(absorb), None)?;
+                        self.scan_title_or_note(&dir, Some(absorb), None)?;
                         continue;
                     }
                     // named sub-series tabs among DIRECT-layout leftovers
@@ -553,7 +603,7 @@ impl Scanner {
                             .collect();
                         absorb_kids.sort();
                         absorb_kids.dedup();
-                        self.scan_title(&dir, Some(absorb_kids), Some(labels))?;
+                        self.scan_title_or_note(&dir, Some(absorb_kids), Some(labels))?;
                         for d in others {
                             if !tabworthy_direct.contains(&d) {
                                 stack.push(dir.join(d));
@@ -561,12 +611,12 @@ impl Scanner {
                         }
                         continue;
                     }
-                    self.scan_title(&dir, Some(seasonish.clone()), None)?;
+                    self.scan_title_or_note(&dir, Some(seasonish.clone()), None)?;
                     for d in others {
                         stack.push(dir.join(d));
                     }
                 } else {
-                    self.scan_title(&dir, None, None)?;
+                    self.scan_title_or_note(&dir, None, None)?;
                     // everything below belongs to this title
                 }
                 continue;
@@ -617,7 +667,7 @@ impl Scanner {
                 if prefix.len() < 6 {
                     let mut sorted = holders.clone();
                     sorted.sort();
-                    self.scan_title(&dir, Some(sorted), None)?;
+                    self.scan_title_or_note(&dir, Some(sorted), None)?;
                     continue;
                 }
             }
@@ -654,7 +704,7 @@ impl Scanner {
                     family = true;
                 }
                 if family {
-                    self.scan_title(&dir, Some(holders.clone()), None)?;
+                    self.scan_title_or_note(&dir, Some(holders.clone()), None)?;
                 } else if season_children.len() >= 2 {
                     let tabworthy: Vec<String> = rest
                         .iter()
@@ -689,20 +739,20 @@ impl Scanner {
                             .collect();
                         absorb_kids.sort();
                         absorb_kids.dedup();
-                        self.scan_title(&dir, Some(absorb_kids), Some(labels))?;
+                        self.scan_title_or_note(&dir, Some(absorb_kids), Some(labels))?;
                         for r in rest {
                             if !tabworthy.contains(&r) {
                                 stack.push(dir.join(r));
                             }
                         }
                     } else {
-                        self.scan_title(&dir, Some(season_children.clone()), None)?;
+                        self.scan_title_or_note(&dir, Some(season_children.clone()), None)?;
                         for r in rest {
                             stack.push(dir.join(r));
                         }
                     }
                 } else {
-                    self.scan_title(&dir, Some(season_children.clone()), None)?;
+                    self.scan_title_or_note(&dir, Some(season_children.clone()), None)?;
                     for r in rest {
                         stack.push(dir.join(r));
                     }
@@ -716,7 +766,7 @@ impl Scanner {
                 .cloned()
                 .collect();
             if holders.len() >= 2 && loose_children.len() == holders.len() && !at_root {
-                self.scan_title(&dir, Some(holders.clone()), None)?;
+                self.scan_title_or_note(&dir, Some(holders.clone()), None)?;
                 continue;
             }
             if !at_root {
@@ -725,7 +775,7 @@ impl Scanner {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if consensus_seasons(&holders, &parent_name) {
-                    self.scan_title(&dir, Some(holders.clone()), None)?;
+                    self.scan_title_or_note(&dir, Some(holders.clone()), None)?;
                     continue;
                 }
             }
@@ -735,7 +785,7 @@ impl Scanner {
                 && !is_grouping_folder_name(&parent_base)
                 && !is_year_folder(&parent_base)
             {
-                self.scan_title(&dir, Some(holders.clone()), None)?;
+                self.scan_title_or_note(&dir, Some(holders.clone()), None)?;
                 continue;
             }
             // shared-name anchor
@@ -759,7 +809,7 @@ impl Scanner {
                     && core_clean.len() >= 4;
                 let consensus = family_match(&core, &parent_name);
                 if singleton || consensus {
-                    self.scan_title(&dir, Some(holders.clone()), None)?;
+                    self.scan_title_or_note(&dir, Some(holders.clone()), None)?;
                     continue;
                 }
             }
@@ -894,6 +944,7 @@ impl Scanner {
             return Ok(());
         }
         let mut stack = vec![folder.to_path_buf()];
+        let mut seen: HashSet<PathBuf> = std::fs::canonicalize(folder).into_iter().collect();
         while let Some(dir) = stack.pop() {
             if self.stopping() {
                 return Err(STOPPED.into());
@@ -925,10 +976,14 @@ impl Scanner {
             };
             let mut subdirs: Vec<PathBuf> = Vec::new();
             for ent in rd.flatten() {
-                let fname = ent.file_name().to_string_lossy().into_owned();
-                match ent.file_type() {
-                    Ok(ft) if ft.is_dir() => subdirs.push(ent.path()),
-                    Ok(ft) if ft.is_file() && is_video_extension(&fname) => {
+                let Some(fname) = self.entry_name(&ent) else { continue };
+                match entry_type(&ent) {
+                    Some((ft, linked)) if ft.is_dir() => {
+                        if !linked || first_visit(&mut seen, &ent.path()) {
+                            subdirs.push(ent.path());
+                        }
+                    }
+                    Some((ft, _)) if ft.is_file() && is_video_extension(&fname) => {
                         if overridden {
                             forced.insert(ent.path());
                         }
@@ -1523,7 +1578,15 @@ impl Scanner {
         result: &ParseResult,
     ) -> Result<(), String> {
         let conn = self.db.conn()?;
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            // deleted, moved or locked since the folder was listed: skip this one file (the
+            // next scan settles it) rather than abort the rest of the folder
+            Err(e) => {
+                self.status.lock().last_error = Some(format!("Skipped {}: {e}", path.display()));
+                return Ok(());
+            }
+        };
         let size = meta.len() as i64;
         let mtime_secs = meta
             .modified()
@@ -1536,7 +1599,7 @@ impl Scanner {
         let path_str = path.to_string_lossy().into_owned();
         let path_key = normalize_path(&path_str);
         let lo = result.episode_number;
-        let hi = result.episode_end.unwrap_or(result.episode_number);
+        let hi = result.episode_end.filter(|h| *h >= lo).unwrap_or(lo);
         let numbers: Vec<f64> = if lo.fract() == 0.0 && hi.fract() == 0.0 {
             (lo as i64..=hi as i64).map(|n| n as f64).collect()
         } else {
@@ -1640,10 +1703,13 @@ impl Scanner {
                                 .file_name()
                                 .map(|s| s.to_string_lossy().to_lowercase())
                                 .unwrap_or_default();
+                            // a renamed folder's old file is gone; one still there is an
+                            // identical copy in another show, which keeps its own row
                             if bn == path
                                 .file_name()
                                 .map(|s| s.to_string_lossy().to_lowercase())
                                 .unwrap_or_default()
+                                && !Path::new(&fp).exists()
                             {
                                 orphan_id = Some(oid);
                                 break;
@@ -1841,6 +1907,7 @@ impl Scanner {
             .unwrap_or_default();
         drop(stmt);
         let mut guard = crate::GuardCache::default();
+        let mut dirs: HashMap<PathBuf, bool> = HashMap::new();
         for (id, key, file_path) in rows {
             let covered = prefixes
                 .iter()
@@ -1848,7 +1915,7 @@ impl Scanner {
             if !covered || guard.file_protected(Path::new(&file_path)) {
                 continue;
             }
-            let gone = !Path::new(&file_path).exists();
+            let gone = surely_gone(Path::new(&file_path), &mut dirs);
             let current: bool = conn
                 .query_row("SELECT missing FROM episodes WHERE id = ?1", [id], |r| {
                     r.get::<_, i64>(0)
@@ -1897,6 +1964,8 @@ impl Scanner {
         drop(stmt);
         let mut stale_ids = Vec::new();
         for (id, key, folder_path) in titles {
+            // a loose title's key isn't a path ("loose::…"); its folder_path, one of its files, is
+            let key = if key.starts_with("loose::") { normalize_path(&folder_path) } else { key };
             let covered = prefixes
                 .iter()
                 .any(|p| key == *p || key.starts_with(&format!("{}/", p)));
@@ -2146,17 +2215,64 @@ fn sweep_cross_title_dups(
         .flatten()
         .collect();
     drop(stmt);
-    for (did, watched, watched_at) in rows {
-        if watched != 0 {
-            let _ = conn.execute(
-                "UPDATE episodes SET watched = 1, watched_at = ?1, position_ms = 0 WHERE id = ?2",
-                rusqlite::params![watched_at, keep_id],
-            );
-        }
-        conn.execute("DELETE FROM episodes WHERE id = ?1", [did])
-            .map_err(|e| e.to_string())?;
+    // all of its state comes along (favourite, resume position, last played), not just watched
+    for (did, _, _) in rows {
+        merge_into(conn, keep_id, did)?;
     }
     Ok(())
+}
+
+/// What a folder entry is, a symlink or junction followed to its target (a show moved to
+/// another drive and linked back); `true` when it was a link. `None`: unreadable, or a link
+/// that leads nowhere.
+fn entry_type(ent: &std::fs::DirEntry) -> Option<(std::fs::FileType, bool)> {
+    let ft = ent.file_type().ok()?;
+    if ft.is_symlink() {
+        std::fs::metadata(ent.path()).ok().map(|m| (m.file_type(), true))
+    } else {
+        Some((ft, false))
+    }
+}
+
+/// A linked folder is walked once: its resolved target is new (no loops through links).
+fn first_visit(seen: &mut HashSet<PathBuf>, p: &Path) -> bool {
+    std::fs::canonicalize(p).is_ok_and(|c| seen.insert(c))
+}
+
+/// The file is gone for sure, not just out of reach. The system has to say "not found" (not
+/// "device not ready" or "access denied"), and when its folder is gone too, the nearest folder
+/// above that still exists must have something in it: an empty one is most likely a mount
+/// point whose drive or share isn't there (Linux leaves the folder behind). `dirs` caches the
+/// verdict per folder.
+fn surely_gone(file: &Path, dirs: &mut HashMap<PathBuf, bool>) -> bool {
+    use std::io::ErrorKind::NotFound;
+    match std::fs::metadata(file) {
+        Ok(_) => return false,
+        Err(e) if e.kind() != NotFound => return false,
+        Err(_) => {}
+    }
+    let Some(parent) = file.parent() else { return true };
+    if let Some(&known) = dirs.get(parent) {
+        return known;
+    }
+    let verdict = match std::fs::metadata(parent) {
+        // its own folder is still there: the file was deleted or moved
+        Ok(m) => m.is_dir(),
+        Err(e) if e.kind() != NotFound => false,
+        Err(_) => {
+            let mut at = parent.parent();
+            loop {
+                let Some(d) = at else { break true };
+                match std::fs::read_dir(d) {
+                    Ok(mut it) => break it.next().is_some(),
+                    Err(e) if e.kind() == NotFound => at = d.parent(),
+                    Err(_) => break false,
+                }
+            }
+        }
+    };
+    dirs.insert(parent.to_path_buf(), verdict);
+    verdict
 }
 
 // ---------------------------------------------------------------------------
@@ -2276,9 +2392,9 @@ fn subtree_has_video(folder: &Path) -> bool {
         }
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for ent in rd.flatten() {
-                match ent.file_type() {
-                    Ok(ft) if ft.is_dir() => stack.push(ent.path()),
-                    Ok(ft) if ft.is_file() && is_video_extension(&ent.file_name().to_string_lossy()) => {
+                match entry_type(&ent) {
+                    Some((ft, _)) if ft.is_dir() => stack.push(ent.path()),
+                    Some((ft, _)) if ft.is_file() && is_video_extension(&ent.file_name().to_string_lossy()) => {
                         return true;
                     }
                     _ => {}
@@ -2974,6 +3090,35 @@ mod tests {
         let labels: String = f.scanner.db.conn().unwrap().query_row("SELECT season_labels FROM titles", [], |r| r.get(0)).unwrap();
         let labels: serde_json::Value = serde_json::from_str(&labels).unwrap();
         assert_eq!(labels, json!({"1": first, "2": second}));
+    }
+
+    #[test]
+    fn only_a_file_surely_gone_counts_as_missing() {
+        let f = Fixture::new();
+        let mut dirs = HashMap::new();
+        // deleted from a folder still there
+        let kept = f.video("Shows/Alpha/Alpha - 01.mkv");
+        let deleted = f.root.join("Shows/Alpha/Alpha - 02.mkv");
+        assert!(!surely_gone(&kept, &mut dirs));
+        assert!(surely_gone(&deleted, &mut dirs));
+        // its whole folder deleted, under a folder that still holds others
+        assert!(surely_gone(&f.root.join("Shows/Beta/Beta - 01.mkv"), &mut dirs));
+        // under an empty folder: a drive or share not mounted there
+        std::fs::create_dir_all(f.root.join("External")).unwrap();
+        assert!(!surely_gone(&f.root.join("External/Gamma/Gamma - 01.mkv"), &mut dirs));
+    }
+
+    #[test]
+    fn a_file_gone_mid_scan_is_skipped_not_fatal() {
+        let f = Fixture::new();
+        let folder = f.root.join("Vanishing");
+        let kept = f.video("Vanishing/Vanishing - 01.mkv");
+        let tid = f.scanner.upsert_title("Vanishing", &folder, &normalize_path(&folder.to_string_lossy())).unwrap();
+        let gone = folder.join("Vanishing - 02.mkv");
+        f.scanner.upsert_episodes(tid, &gone, &ParseResult::new(1, 2.0, None, "low")).unwrap();
+        assert!(f.scanner.status().last_error.is_some_and(|e| e.contains("Vanishing - 02")));
+        f.scanner.upsert_episodes(tid, &kept, &ParseResult::new(1, 1.0, None, "low")).unwrap();
+        assert_eq!(f.rows().iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), vec![(1, 1.0)], "only the file still there");
     }
 
     #[test]

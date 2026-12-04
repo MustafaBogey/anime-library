@@ -339,7 +339,7 @@ impl Library {
         duration_ms: f64,
     ) -> Result<Option<ProgressOutcome>> {
         let (threshold, _) = self.thresholds();
-        self.progress_write(episode_id, None, position_ms, duration_ms, threshold, None)
+        self.progress_write(episode_id, None, None, position_ms, duration_ms, threshold, None)
     }
 
     /// Mark an episode completed exactly as crossing the watched threshold
@@ -405,6 +405,7 @@ impl Library {
         &self,
         episode_id: i64,
         title_id: Option<i64>,
+        file_path: Option<&str>,
         pos_ms: f64,
         dur_ms: f64,
         threshold: f64,
@@ -414,6 +415,20 @@ impl Library {
             return Ok(None);
         }
         let conn = self.db().conn()?;
+        // a scan re-created the row under a new id while it played (a folder renamed): the
+        // file finds it again, and its title with it
+        let gone = file_path.is_some() && conn.query_row("SELECT 1 FROM episodes WHERE id = ?1", [episode_id], |_| Ok(())).is_err();
+        let (episode_id, title_id) = match file_path.filter(|_| gone).and_then(|p| {
+            conn.query_row(
+                "SELECT id, title_id FROM episodes WHERE path_key = ?1 ORDER BY id LIMIT 1",
+                [crate::parser::normalize_path(p)],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .ok()
+        }) {
+            Some((id, t)) => (id, Some(t)),
+            None => (episode_id, title_id),
+        };
         let title_id = match title_id {
             Some(t) => t,
             None => conn
@@ -785,6 +800,7 @@ impl PlaybackSession {
         self.lib.progress_write(
             self.current().episode_id,
             Some(self.title_id),
+            Some(&self.current().file_path),
             position_s * 1000.0,
             duration_s * 1000.0,
             self.threshold,

@@ -202,13 +202,15 @@ impl Library {
         if key.is_empty() || key.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
             return Err(Error::Invalid(format!("not a folder inside the title: {folder}")));
         }
+        // one of the folders the panel lists: `key` is lower-case, so joining it onto the title
+        // folder misses a "Season 2" on a case-sensitive file system
+        if season.is_some_and(|s| (0..=999).contains(&s)) && !self.folder_seasons(title_id)?.iter().any(|f| f.folder == key) {
+            return Err(Error::NotFound(format!("no folder “{folder}” in the title")));
+        }
         let conn = self.db().conn()?;
         match season {
             Some(s) if !(0..=999).contains(&s) => return Err(Error::Invalid(format!("no such season: {s}"))),
             Some(s) => {
-                if !Path::new(&folder_path).join(&key).is_dir() {
-                    return Err(Error::NotFound(format!("no folder “{folder}” in the title")));
-                }
                 conn.execute(
                     "INSERT INTO folder_seasons(title_path_key, folder, season) VALUES(?1, ?2, ?3)
                      ON CONFLICT(title_path_key, folder) DO UPDATE SET season = excluded.season",

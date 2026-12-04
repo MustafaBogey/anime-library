@@ -390,7 +390,8 @@ fn seek_bar(s: &App, sw: f32) -> El {
         let time = clock(at);
         let name_w = chapter.as_ref().map_or(0.0, |c| 8.2 * c.chars().count().min(28) as f32 + 12.0);
         let bw = (30.0 + 7.4 * time.chars().count() as f32 + name_w).clamp(70.0, 340.0);
-        let bx = (sw * hx - bw / 2.0).clamp(-6.0, sw - bw + 6.0);
+        // min then max, not clamp: in a window narrower than the bubble the bounds cross
+        let bx = (sw * hx - bw / 2.0).min(sw - bw + 6.0).max(-6.0);
         let mut bubble = row().key("pl-bubble").absolute(bx, -44.0).w(bw).h(32.0).px(12.0).gap(10.0).center().radius(16.0)
             .fill(th::surface_hi().alpha(0.94)).border(1.0, th::violet_hi().alpha(0.35)).shadow(8.0, 26.0, Color::BLACK.alpha(0.5)).inert();
         if let Some(c) = chapter {

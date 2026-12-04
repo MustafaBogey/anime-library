@@ -203,6 +203,10 @@ pub fn protected_dirs() -> Vec<PathBuf> {
 
 /// True for a component Win32 would silently rewrite or treat specially.
 fn suspicious_component(name: &str) -> bool {
+    if !cfg!(windows) {
+        // macOS and Linux store these names as they are (a name Finder shows as "AC/DC" is stored as "AC:DC")
+        return name.chars().any(|c| (c as u32) < 0x20);
+    }
     name.ends_with('.')
         || name.ends_with(' ')
         || name

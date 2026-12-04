@@ -14,7 +14,7 @@
 //! Every network call goes through the store's worker (`Req::MatchSearch`, `Req::PinMatch`, …),
 //! never this thread.
 
-use crate::app::{App, load_into};
+use crate::app::{App, Screen, load_into};
 use crate::components::widgets::{glass_button_h, kicker, primary_button};
 use crate::data::Req;
 use crate::theme as th;
@@ -43,6 +43,8 @@ pub struct Fix {
     pub folders_error: Option<String>,
     /// A folder whose new season is being applied (rescan pending).
     pub folder_busy: Option<String>,
+    /// Seconds left of a wait AniList asked for, while something here waits on it (`tick`).
+    pub wait_s: Option<u64>,
 }
 
 /// Open the panel on a title: its match and folders load, and the folder name is searched.
@@ -68,6 +70,7 @@ pub fn open(s: &mut App, title: i64) {
         seq: 0,
         picked: None,
         pinning: false,
+        wait_s: None,
         folders: None,
         folders_error: None,
         folder_busy: None,
@@ -160,11 +163,15 @@ pub fn on_pinned(s: &mut App, title: i64, res: Result<MatchCandidate, String>) {
                 f.current = Some(m);
             }
             s.send(Req::Library);
-            s.send(Req::Title(title));
+            // Req::Title also makes it the worker's refetch target: only while its page is
+            // still the open one, or a page opened since would stop refreshing
+            if s.screen == Screen::Details(title) {
+                s.send(Req::Title(title));
+            }
             load_thumbs(s);
         }
         Err(e) => {
-            if let Some(f) = s.fix.as_mut() {
+            if let Some(f) = s.fix.as_mut().filter(|f| f.title == title) {
                 f.pinning = false;
             }
             s.toast_error(format!("Couldn't pin that match: {e}"));
@@ -218,6 +225,25 @@ fn section_title(label: &str, hint: &str) -> El {
 }
 
 /// A quiet line that breathes while something loads.
+/// `plain` normally; while AniList has asked for a pause, what goes on once it ends, and when.
+fn waiting(f: &Fix, plain: &str, then: &str) -> String {
+    match f.wait_s {
+        Some(n) => format!("AniList asked for a short pause: {then} in {n} s…"),
+        None => plain.to_string(),
+    }
+}
+
+/// Once a second while the panel waits on AniList: the seconds left of a pause it asked for.
+/// True when that changed (the panel redraws).
+pub fn tick(s: &mut App) -> bool {
+    let Some(f) = s.fix.as_mut() else { return false };
+    let busy = f.searching || f.pinning || f.current_loading;
+    let wait = busy.then(anime_core::artfinder::anilist_wait).flatten().map(|d| d.as_secs() + 1);
+    let changed = wait != f.wait_s;
+    f.wait_s = wait;
+    changed
+}
+
 fn pending(key: &str, label: &str) -> El {
     text(label.to_string()).key(key).font(th::ui(13.0, 400.0)).color(th::text_3())
         .cycle(rune::Cycle { period: 1.6, phase: 0.0, stops: &[(0.0, 0.45), (0.5, 1.0), (1.0, 0.45)], still: 0.8, fps: 30.0 })
@@ -257,7 +283,7 @@ fn current_card(s: &App, f: &Fix) -> El {
                     }));
             }
         }
-        (None, true) => card = card.child(pending("fix-current-wait", "Looking up the current match…")),
+        (None, true) => card = card.child(pending("fix-current-wait", &waiting(f, "Looking up the current match…", "looking up the current match"))),
         (None, false) => {
             let why = f.current_error.clone().unwrap_or_else(|| "Not matched to AniList yet. Without a match there are no online episode titles, synopsis or season counts — pick the right entry below.".into());
             card = card.child(col().grow(1.0).min_w(0.0).gap(5.0)
@@ -344,7 +370,7 @@ fn result_row(s: &App, f: &Fix, m: &MatchCandidate) -> El {
 fn results(s: &App, f: &Fix) -> El {
     let mut list = col().key("fix-results").w_full().gap(8.0);
     if f.searching && f.results.is_empty() {
-        return list.child(pending("fix-searching", "Searching AniList…"));
+        return list.child(pending("fix-searching", &waiting(f, "Searching AniList…", "searching")));
     }
     if let Some(e) = &f.search_error {
         list = list.child(text(e.clone()).font(th::ui(13.0, 400.0)).color(th::rose().alpha(0.85)).wrap());
@@ -439,6 +465,10 @@ fn footer(f: &Fix) -> El {
         Some(m) if m.pinned => (format!("“{}” is already pinned.", m.title), false),
         Some(m) => (format!("Pin “{}”: its cover, banner, episode titles and seasons replace the current ones.", m.title), true),
         None => ("Pick the right entry above, then pin it.".to_string(), false),
+    };
+    let note = match (f.pinning, f.wait_s) {
+        (true, Some(n)) => format!("AniList asked for a short pause: pinning in {n} s…"),
+        _ => note,
     };
     let bar = row().key("fix-footer").w_full().px(28.0).py(16.0).gap(18.0).items_center()
         .fill(th::bg().alpha(0.35))

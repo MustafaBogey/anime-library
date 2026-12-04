@@ -490,3 +490,14 @@ pub struct AppInfo {
     pub data_dir: String,
     pub thumbs_dir: String,
 }
+
+/// A title's watch state, taken before a bulk change so the change can be undone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchSnapshot {
+    pub title_id: i64,
+    /// The title-level Watched flag.
+    pub watched: bool,
+    pub celebrated_at: Option<i64>,
+    /// Every episode: id, watched, watched_at, position_ms.
+    pub episodes: Vec<(i64, bool, Option<String>, i64)>,
+}

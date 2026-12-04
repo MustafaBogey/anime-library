@@ -228,9 +228,36 @@ pub enum RenderSize {
     FitUpscale { width: u32, height: u32 },
 }
 
+/// The most pixels a frame gets: 4K's.
+const MAX_FRAME_PIXELS: f64 = 3840.0 * 2160.0;
+
+/// mpv's `loadfile` takes an index argument (0.38 and later) going by `mpv-version` ("mpv
+/// 0.37.0", "mpv v0.38.0-dirty"); a version it can't read (a git build) counts as new.
+pub fn loadfile_takes_index(version: &str) -> bool {
+    let v = version.trim();
+    let v = v.strip_prefix("mpv").unwrap_or(v).trim().trim_start_matches('v');
+    let mut parts = v.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (0, 38),
+        _ => true,
+    }
+}
+
 impl RenderSize {
-    /// The frame size for a video of `vw`×`vh`.
+    /// The frame size for a video of `vw`×`vh`: at most 4K worth of pixels, so a file claiming
+    /// an absurd size (16384 on a side) can't make every frame a gigabyte.
     pub fn target(self, vw: u32, vh: u32) -> (u32, u32) {
+        let (w, h) = self.fit(vw, vh);
+        let px = w as f64 * h as f64;
+        if px <= MAX_FRAME_PIXELS {
+            return (w, h);
+        }
+        let s = (MAX_FRAME_PIXELS / px).sqrt();
+        let even = |v: f64| ((v.floor() as u32) & !1).max(2);
+        (even(w as f64 * s), even(h as f64 * s))
+    }
+
+    fn fit(self, vw: u32, vh: u32) -> (u32, u32) {
         let (bw, bh, upscale) = match self {
             RenderSize::Native => return (vw, vh),
             RenderSize::Fit { width, height } => (width, height, false),
@@ -392,6 +419,8 @@ struct Shared {
     /// Bumped whenever the surface is cleared; a frame rendered across a bump is dropped, so a
     /// render in flight during `stop` can't put the old picture back.
     epoch: AtomicU64,
+    /// mpv older than 0.38: `loadfile` takes its per-file options third (no index argument).
+    legacy_loadfile: bool,
 }
 
 const QUEUE_CAP: usize = 1024;
@@ -565,6 +594,19 @@ impl Player {
                 let level = CString::new(level.unwrap_or_else(|| "warn".into())).unwrap();
                 (api.request_log_messages)(h, level.as_ptr());
             }
+            let version = {
+                let name = CString::new("mpv-version").unwrap();
+                let p = (api.get_property_string)(h, name.as_ptr());
+                if p.is_null() {
+                    String::new()
+                } else {
+                    let v = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                    (api.free)(p as *mut c_void);
+                    v
+                }
+            };
+            debug!("{version}");
+            let legacy_loadfile = !loadfile_takes_index(&version);
             let work = Snapshot { idle: true, volume: opts.volume, muted: opts.muted, ..Snapshot::default() };
             let sh = Arc::new(Shared {
                 api,
@@ -585,6 +627,7 @@ impl Player {
                 stop_events: AtomicBool::new(false),
                 time_wake_ms: AtomicU64::new(250),
                 epoch: AtomicU64::new(0),
+                legacy_loadfile,
             });
             let events = {
                 let sh = sh.clone();
@@ -753,8 +796,13 @@ impl Player {
             start.push_str(",hr-seek=no");
         }
         // loadfile <url> <flags> <index> <options>: the per-file `start` applies to this file
-        // only, so the first frame shown is already the resume point.
-        let args: Vec<&str> = if start_ms > 0 { vec!["loadfile", p, "replace", "-1", &start] } else { vec!["loadfile", p, "replace"] };
+        // only, so the first frame shown is already the resume point. Before mpv 0.38 (the
+        // libmpv2 Debian and Ubuntu ship) there is no index: the options come third.
+        let args: Vec<&str> = match (start_ms > 0, self.sh.legacy_loadfile) {
+            (true, false) => vec!["loadfile", p, "replace", "-1", &start],
+            (true, true) => vec!["loadfile", p, "replace", &start],
+            (false, _) => vec!["loadfile", p, "replace"],
+        };
         // `pause` outlives the file, and keep-open pauses at EOF: start the new file playing
         // (or held, for a preload). Async commands run in order, so this lands before the load.
         self.sh.command(&["set", "pause", if paused { "yes" } else { "no" }])?;
@@ -1646,6 +1694,30 @@ fn render_loop(mut r: Renderer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loadfile_index_from_the_version() {
+        for (v, new) in [
+            ("mpv 0.37.0", false),
+            ("mpv 0.35.1+dfsg-1", false),
+            ("mpv v0.38.0", true),
+            ("mpv v0.39.0-dirty", true),
+            ("mpv 1.0.0", true),
+            ("mpv git-2024-05-01-abcdef", true),
+            ("", true),
+        ] {
+            assert_eq!(loadfile_takes_index(v), new, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_huge_claimed_size_is_capped() {
+        let (w, h) = RenderSize::Native.target(16384, 16384);
+        assert!(w as f64 * h as f64 <= MAX_FRAME_PIXELS && w == h && w % 2 == 0, "{w}x{h}");
+        let (w, h) = RenderSize::Fit { width: 0, height: 0 }.target(16384, 4096);
+        assert!(w as f64 * h as f64 <= MAX_FRAME_PIXELS && w == 4 * h, "{w}x{h}");
+        assert_eq!(RenderSize::Native.target(3840, 2160), (3840, 2160), "4K itself stays");
+    }
 
     #[test]
     fn render_size_targets() {

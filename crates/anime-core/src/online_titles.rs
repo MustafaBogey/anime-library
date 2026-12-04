@@ -2326,8 +2326,9 @@ pub(crate) fn owned_numbers<'a>(eps: impl Iterator<Item = &'a crate::types::Epis
 /// is that one. Anywhere else an episode 0 stays an extra (a prologue beside 1–4 of 12).
 pub(crate) fn finish_count(c: &mut crate::types::EpisodeCount, owned: &std::collections::BTreeSet<i64>, has_zero: bool) {
     c.owned = owned.range(c.first..=c.last).count() as i64;
-    c.expected = if c.airing { c.aired.or(c.official) } else { c.official.or(c.aired) }.unwrap_or(0).max(0);
-    let upto = (c.first + c.expected - 1).min(c.last);
+    // bounded: a reply claiming two billion episodes would walk them all on every details load
+    c.expected = if c.airing { c.aired.or(c.official) } else { c.official.or(c.aired) }.unwrap_or(0).clamp(0, 10_000);
+    let upto = c.first.saturating_add(c.expected - 1).min(c.last);
     c.missing = if upto >= c.first { (c.first..=upto).filter(|n| !owned.contains(n)).count() as i64 } else { 0 };
     if has_zero && c.first == 1 && c.missing == 1 && !owned.contains(&upto) {
         c.owned += 1;

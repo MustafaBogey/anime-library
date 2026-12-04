@@ -20,6 +20,16 @@ app=$(cd "$(dirname "$0")/.." && pwd)    # .../AnimeRune/app
 root=$(dirname "$app")                   # .../AnimeRune
 dist="$root/dist"
 bundle="$dist/AnimeRune.app"
+# A build for others: the compiler's own paths (your home folder, this checkout) are rewritten so
+# the binary doesn't carry them, as package.ps1 does. Its own target folder keeps these flags from
+# rebuilding the everyday build, and its own CARGO_HOME keeps the home folder out of paths that
+# dependencies bake in with env!(). 0x1F separates the flags, so a path with a space stays whole.
+export CARGO_TARGET_DIR="$app/target/package"
+export CARGO_HOME="$app/target/package/cargo-home"
+unset RUSTFLAGS
+us=$(printf '\037')
+# and no symbol table: its names (build folders among them) escape the remap
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~${us}--remap-path-prefix=$root=anime-library${us}-Cstrip=symbols"
 build=1
 install=0
 for a in "$@"; do
@@ -34,7 +44,7 @@ cd "$app"
 if [ $build = 1 ]; then
     cargo build --release
 fi
-exe="$app/target/release/animerune"
+exe="$CARGO_TARGET_DIR/release/animerune"
 score="$app/assets/eclipse-score.wav"
 for f in "$exe" "$score"; do
     [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }

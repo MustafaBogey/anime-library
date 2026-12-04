@@ -564,7 +564,7 @@ impl Library {
         let mut stmt = conn.prepare(
             "SELECT t.id, t.name, t.watched,
                     SUM(CASE WHEN e.missing = 0 THEN 1 ELSE 0 END) AS episodes_total,
-                    SUM(e.watched) AS episodes_watched,
+                    SUM(CASE WHEN e.missing = 0 THEN e.watched ELSE 0 END) AS episodes_watched,
                     SUM(e.favorite) AS favorite_count,
                     MAX(e.last_played_at) AS last_played_at,
                     t.art_path, t.banner_path,
@@ -1293,6 +1293,8 @@ impl Library {
                 "UPDATE episodes SET watched = 0, watched_at = NULL, position_ms = 0 WHERE id = ?1",
                 [episode_id],
             )?;
+            // an episode left to watch: the show isn't watched any more (as the bulk reset does)
+            conn.execute("UPDATE titles SET watched = 0 WHERE id = ?1", [title_id])?;
         }
         self.emit(CoreEvent::TitleChanged { title_id });
         self.emit(CoreEvent::ContinueChanged);
@@ -1341,7 +1343,7 @@ impl Library {
             drop(stmt);
             for id in ids {
                 if watched {
-                    conn.execute("UPDATE episodes SET watched = 1, watched_at = ?2, position_ms = 0 WHERE id = ?1", rusqlite::params![id, stamp])?;
+                    conn.execute("UPDATE episodes SET watched = 1, watched_at = COALESCE(watched_at, ?2), position_ms = 0 WHERE id = ?1", rusqlite::params![id, stamp])?;
                 } else {
                     conn.execute("UPDATE episodes SET watched = 0, watched_at = NULL, position_ms = 0 WHERE id = ?1", [id])?;
                 }
@@ -1349,12 +1351,12 @@ impl Library {
         } else {
             match (watched, season) {
                 (true, Some(s)) => conn.execute(
-                    "UPDATE episodes SET watched = 1, watched_at = ?3, position_ms = 0
+                    "UPDATE episodes SET watched = 1, watched_at = COALESCE(watched_at, ?3), position_ms = 0
                      WHERE title_id = ?1 AND season = ?2",
                     rusqlite::params![title_id, s, stamp],
                 )?,
                 (true, None) => conn.execute(
-                    "UPDATE episodes SET watched = 1, watched_at = ?2, position_ms = 0 WHERE title_id = ?1",
+                    "UPDATE episodes SET watched = 1, watched_at = COALESCE(watched_at, ?2), position_ms = 0 WHERE title_id = ?1",
                     rusqlite::params![title_id, stamp],
                 )?,
                 (false, Some(s)) => conn.execute(
@@ -1397,6 +1399,44 @@ impl Library {
             "UPDATE titles SET celebrated_at = ?1 WHERE id = ?2",
             rusqlite::params![episodes, title_id],
         )?;
+        Ok(())
+    }
+
+    /// The title's watch state as it is now, for [`restore_watch`](Self::restore_watch).
+    pub fn watch_snapshot(&self, title_id: i64) -> Result<crate::types::WatchSnapshot> {
+        let conn = self.db().conn()?;
+        let (watched, celebrated_at) = conn
+            .query_row("SELECT watched, celebrated_at FROM titles WHERE id = ?1", [title_id], |r| {
+                Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<i64>>(1)?))
+            })
+            .map_err(|_| Error::NotFound("title not found".into()))?;
+        let mut stmt = conn.prepare("SELECT id, watched, watched_at, position_ms FROM episodes WHERE title_id = ?1")?;
+        let episodes = stmt
+            .query_map([title_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?.unwrap_or(0)))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(crate::types::WatchSnapshot { title_id, watched, celebrated_at, episodes })
+    }
+
+    /// Put a title's watch state back as [`watch_snapshot`](Self::watch_snapshot) took it
+    /// (the Undo after a bulk change). Episodes gone since are skipped.
+    pub fn restore_watch(&self, snap: &crate::types::WatchSnapshot) -> Result<()> {
+        let conn = self.db().conn()?;
+        let tx = conn.unchecked_transaction()?;
+        for (id, watched, at, pos) in &snap.episodes {
+            tx.execute(
+                "UPDATE episodes SET watched = ?1, watched_at = ?2, position_ms = ?3 WHERE id = ?4",
+                rusqlite::params![*watched as i64, at, pos, id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE titles SET watched = ?1, celebrated_at = ?2 WHERE id = ?3",
+            rusqlite::params![snap.watched as i64, snap.celebrated_at, snap.title_id],
+        )?;
+        tx.commit()?;
+        self.emit(CoreEvent::TitleChanged { title_id: snap.title_id });
+        self.emit(CoreEvent::ContinueChanged);
         Ok(())
     }
 

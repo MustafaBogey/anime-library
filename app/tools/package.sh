@@ -15,6 +15,16 @@ set -euo pipefail
 app="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(dirname "$app")"
 dist="$root/dist/AnimeRune"
+# A build for others: the compiler's own paths (your home folder, this checkout) are rewritten so
+# the binary doesn't carry them, as package.ps1 does. Its own target folder keeps these flags from
+# rebuilding the everyday build, and its own CARGO_HOME keeps the home folder out of paths that
+# dependencies bake in with env!(). 0x1F separates the flags, so a path with a space stays whole.
+export CARGO_TARGET_DIR="$app/target/package"
+export CARGO_HOME="$app/target/package/cargo-home"
+unset RUSTFLAGS
+us=$(printf '\037')
+# and no symbol table: its names (build folders among them) escape the remap
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~${us}--remap-path-prefix=$root=anime-library${us}-Cstrip=symbols"
 
 if [[ "${1:-}" != "--no-build" ]]; then
     (cd "$app" && cargo build --release)
@@ -22,8 +32,8 @@ fi
 # the icon writer shares the release build's dependencies, so this is a quick link
 (cd "$app" && cargo build --release --example icon_png)
 
-bin="$app/target/release/animerune"
-icons="$app/target/release/examples/icon_png"
+bin="$CARGO_TARGET_DIR/release/animerune"
+icons="$CARGO_TARGET_DIR/release/examples/icon_png"
 score="$app/assets/eclipse-score.wav"
 for f in "$bin" "$icons" "$score"; do
     [[ -f "$f" ]] || { echo "missing: $f" >&2; exit 1; }

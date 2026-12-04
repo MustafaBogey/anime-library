@@ -28,7 +28,6 @@ const ANILIST_URL: &str = "https://graphql.anilist.co";
 pub const MIN_GAP_S: f64 = 1.25;
 /// The gap before AniList has said its limit: under its degraded 30 a minute.
 const DEFAULT_GAP_S: f64 = 2.2;
-const KITSU_URL: &str = "https://kits.io/api/edge/anime";
 /// The gap between two Kitsu requests (episode lists, mappings). Kitsu publishes no limit;
 /// this stays well under anything it has been seen to enforce.
 pub const KITSU_GAP_S: f64 = 1.5;
@@ -328,7 +327,8 @@ impl ArtFinder {
     }
 
     fn pacing(&self) {
-        let hold = *self.hold_until.lock();
+        let shared = ANILIST_HOLDS.lock().get(&self.anilist_url).copied();
+        let hold = (*self.hold_until.lock()).max(shared);
         if let Some(until) = hold {
             self.sleep(until.saturating_duration_since(Instant::now()));
             *self.hold_until.lock() = None;
@@ -357,10 +357,11 @@ impl ArtFinder {
     /// Reads AniList's rate-limit headers: the pacing gap follows `X-RateLimit-Limit`, and an
     /// exhausted `X-RateLimit-Remaining` holds every request until `X-RateLimit-Reset`.
     fn note_rate_headers(&self, headers: &reqwest::header::HeaderMap) {
-        let num = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+        let num = |k: &str| header_secs(headers, k);
         if let Some(limit) = num("X-RateLimit-Limit").filter(|l| *l > 0.0) {
             // a tenth under the limit, never faster than MIN_GAP_S
-            *self.gap_s.lock() = (66.0 / limit).max(MIN_GAP_S);
+            // bounded both ways: a "limit" of 1e-300 would mean a gap of 1e301 seconds
+            *self.gap_s.lock() = (66.0 / limit).clamp(MIN_GAP_S, 10.0);
         }
         if num("X-RateLimit-Remaining").is_some_and(|r| r <= 1.0) {
             let wait = num("X-RateLimit-Reset")
@@ -383,6 +384,11 @@ impl ArtFinder {
         if h.is_none_or(|t| t < until) {
             *h = Some(until);
         }
+        // the Fix panel's finders are fresh instances: they must see the worker's hold too
+        let mut all = ANILIST_HOLDS.lock();
+        all.retain(|_, t| *t > Instant::now());
+        let shared = all.entry(self.anilist_url.clone()).or_insert(until);
+        *shared = (*shared).max(until);
     }
 
     fn post_graphql(&self, query: &str, vars: &serde_json::Value) -> Result<reqwest::blocking::Response, ArtFinderError> {
@@ -412,12 +418,7 @@ impl ArtFinder {
             if ![429, 500, 502, 503, 504].contains(&status) {
                 break;
             }
-            let retry_after = resp
-                .headers()
-                .get("Retry-After")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<f64>().ok());
-            let delay = retry_after.unwrap_or(15.0).clamp(1.0, 120.0);
+            let delay = header_secs(resp.headers(), "Retry-After").unwrap_or(15.0).clamp(1.0, 120.0);
             if status == 429 {
                 self.hold_for(delay);
             }
@@ -432,7 +433,7 @@ impl ArtFinder {
         if !status.is_success() && status.as_u16() != 404 {
             return Err(ArtFinderError(format!("anilist: HTTP {}", status.as_u16())));
         }
-        let body: serde_json::Value = resp.json().map_err(|e| ArtFinderError(format!("anilist: {e}")))?;
+        let body: serde_json::Value = json_capped(resp).map_err(|e| ArtFinderError(format!("anilist: {e}")))?;
         // a 404 is a clean miss only when AniList says so (`errors[].status == 404`)
         if status.as_u16() == 404
             && !body["errors"].as_array().is_some_and(|e| e.iter().any(|x| x["status"].as_i64() == Some(404)))
@@ -480,8 +481,7 @@ impl ArtFinder {
         if !resp.status().is_success() {
             return Err(ArtFinderError(format!("kitsu: HTTP {}", resp.status().as_u16())));
         }
-        let data: serde_json::Value = resp
-            .json()
+        let data: serde_json::Value = json_capped(resp)
             .map_err(|e| ArtFinderError(format!("kitsu: {}", e)))?;
         let first = data["data"].as_array().and_then(|a| a.first());
         let Some(entry) = first else { return Ok(None) };
@@ -674,7 +674,7 @@ impl ArtFinder {
         if !resp.status().is_success() {
             return Err(ArtFinderError(format!("kitsu: HTTP {}", resp.status().as_u16())));
         }
-        let data: serde_json::Value = resp.json().map_err(|e| ArtFinderError(format!("kitsu: {}", e)))?;
+        let data: serde_json::Value = json_capped(resp).map_err(|e| ArtFinderError(format!("kitsu: {}", e)))?;
         let canonical = data["data"][0]["attributes"]["canonicalTitle"].as_str().unwrap_or_default().to_string();
         Ok(data["included"]
             .as_array()
@@ -724,13 +724,7 @@ impl ArtFinder {
             if ![429, 500, 502, 503, 504].contains(&status) {
                 break;
             }
-            let delay = resp
-                .headers()
-                .get("Retry-After")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(20.0)
-                .clamp(1.0, 120.0);
+            let delay = header_secs(resp.headers(), "Retry-After").unwrap_or(20.0).clamp(1.0, 120.0);
             // slow down for the rest of this run: twice the gap, at most 10 s
             {
                 let mut gap = self.kitsu_gap_s.lock();
@@ -749,7 +743,7 @@ impl ArtFinder {
         if !status.is_success() {
             return Err(ArtFinderError(format!("kitsu: HTTP {}", status.as_u16())));
         }
-        resp.json().map(Some).map_err(|e| ArtFinderError(format!("kitsu: {e}")))
+        json_capped(resp).map(Some).map_err(|e| ArtFinderError(format!("kitsu: {e}")))
     }
 
     /// The Kitsu entry an external id maps to: (kitsu id, episodeCount). `None` when Kitsu has
@@ -875,7 +869,7 @@ impl ArtFinder {
     /// An image's bytes and file extension. `None` on transport errors, non-2xx
     /// statuses, non-image content types and empty bodies.
     fn fetch_image(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        let resp = self
+        let mut resp = self
             .client
             .get(url)
             .timeout(Duration::from_secs(12))
@@ -892,8 +886,13 @@ impl ArtFinder {
         if !is_image {
             return None;
         }
-        let bytes = resp.bytes().ok()?;
-        if bytes.is_empty() {
+        // capped: a poster is a few hundred KB, and a bad CDN reply mustn't fill memory
+        if resp.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut resp, MAX_IMAGE_BYTES + 1), &mut bytes).ok()?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
             return None;
         }
         let suffix = url
@@ -902,7 +901,7 @@ impl ArtFinder {
             .and_then(|p| Path::new(p).extension().map(|e| e.to_string_lossy().to_lowercase()))
             .filter(|e| ["jpg", "jpeg", "png", "webp"].contains(&e.as_str()))
             .unwrap_or_else(|| "jpg".to_string());
-        Some((bytes.to_vec(), suffix))
+        Some((bytes, suffix))
     }
 }
 
@@ -970,9 +969,60 @@ pub fn remove_banners(cache_dir: &Path, title_id: i64, keep: Option<&str>) {
     }
 }
 
+/// How much longer AniList has asked this app to wait (a 429, or its per-minute budget spent),
+/// if it still has: every request to it sleeps until then, so a panel waiting on one can say why.
+pub fn anilist_wait() -> Option<Duration> {
+    ANILIST_HOLDS.lock().get(ANILIST_URL).map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+}
+
+/// An API reply's JSON, read through a cap (no AniList, Kitsu or AniSkip reply comes near it),
+/// so a broken or hostile server can't fill memory.
+pub(crate) fn json_capped<T: serde::de::DeserializeOwned>(resp: reqwest::blocking::Response) -> Result<T, String> {
+    const MAX: u64 = 8 * 1024 * 1024;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(resp, MAX + 1), &mut buf).map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX {
+        return Err("reply too large".into());
+    }
+    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+}
+
+/// The largest poster or banner download accepted.
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Rate-limit holds by AniList endpoint, shared by every `ArtFinder` in the process.
+static ANILIST_HOLDS: Lazy<Mutex<std::collections::HashMap<String, Instant>>> =
+    Lazy::new(Default::default);
+
+/// A numeric header (`Retry-After`, `X-RateLimit-*`), finite only: "NaN" and "inf" parse as
+/// f64, and NaN survives `clamp` to panic in `Duration::from_secs_f64`.
+fn header_secs(headers: &reqwest::header::HeaderMap, k: &str) -> Option<f64> {
+    headers.get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_on_anilist_is_visible_to_every_finder() {
+        let f = ArtFinder::new(std::env::temp_dir());
+        f.hold_for(0.6);
+        let left = anilist_wait().expect("the hold shows");
+        assert!(left <= Duration::from_millis(600) && left > Duration::from_millis(300), "{left:?}");
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(anilist_wait(), None, "gone once it ends");
+    }
+
+    #[test]
+    fn a_non_finite_wait_header_is_ignored() {
+        let mut h = reqwest::header::HeaderMap::new();
+        for (v, want) in [(" 3 ", Some(3.0)), ("NaN", None), ("inf", None), ("-inf", None), ("soon", None)] {
+            h.insert("Retry-After", v.parse().unwrap());
+            assert_eq!(header_secs(&h, "Retry-After"), want, "{v:?}");
+        }
+        assert_eq!(header_secs(&h, "X-RateLimit-Reset"), None);
+    }
     use std::io::{Read, Write};
 
     /// One-shot local HTTP server: each request gets the canned response

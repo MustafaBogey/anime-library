@@ -201,6 +201,8 @@ pub struct Toast {
     pub error: bool,
     /// Set by `poll` on the toast's first frame (the clock lives there).
     pub due: Option<f64>,
+    /// A bulk change's toast: its Undo button puts this back.
+    pub undo: Option<anime_core::WatchSnapshot>,
 }
 
 /// State a headless `--scene` asks `setup` to prepare once the library has loaded.
@@ -709,9 +711,28 @@ impl App {
     pub fn toast_error(&mut self, text: impl Into<String>) {
         self.push_toast(text.into(), true);
     }
+    /// A toast with an Undo button that puts `snap` back.
+    pub fn toast_undo(&mut self, text: String, snap: anime_core::WatchSnapshot) {
+        self.push_toast(text, false);
+        if let Some(t) = self.toasts.last_mut() {
+            t.undo = Some(snap);
+        }
+    }
+    /// The Undo button of toast `id`: its change is put back, and the toast goes.
+    pub fn undo_toast(&mut self, id: u64) {
+        if let Some(i) = self.toasts.iter().position(|t| t.id == id)
+            && let Some(snap) = self.toasts.remove(i).undo
+        {
+            // putting a finished show back finishes nothing: no finale for it
+            if self.watching == Some(snap.title_id) {
+                self.watching = None;
+            }
+            self.send(Req::RestoreWatch(snap));
+        }
+    }
     fn push_toast(&mut self, text: String, error: bool) {
         self.toast_seq += 1;
-        self.toasts.push(Toast { id: self.toast_seq, text, error, due: None });
+        self.toasts.push(Toast { id: self.toast_seq, text, error, due: None, undo: None });
         // at most three on screen; the oldest leaves first
         while self.toasts.len() > 3 {
             self.toasts.remove(0);
@@ -990,7 +1011,9 @@ pub fn visible_episodes(s: &App) -> Vec<&Episode> {
 /// modified time, and the cache (which shares handles by path and size) gets a size nudged by
 /// it: a thumbnail read while it was still being written, or rewritten later, would otherwise
 /// keep its first (blank) load for as long as the app ran (Rosaletta's Continue card).
-pub fn load_into(cache: &ImageCache, slot: &mut HashMap<i64, (String, Image)>, id: i64, path: &str, key: &str, size: f32) {
+/// Loads `path` into `slot[id]` unless it holds this file at this modification time already;
+/// true when it loaded.
+pub fn load_into(cache: &ImageCache, slot: &mut HashMap<i64, (String, Image)>, id: i64, path: &str, key: &str, size: f32) -> bool {
     let stamp = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -998,10 +1021,11 @@ pub fn load_into(cache: &ImageCache, slot: &mut HashMap<i64, (String, Image)>, i
         .map_or(0, |d| d.as_millis());
     let key = format!("{key}@{stamp}");
     if slot.get(&id).is_some_and(|(k, _)| *k == key) {
-        return;
+        return false;
     }
     let bump = (stamp % 997) as f32 * 0.001;
     slot.insert(id, (key, cache.file(path, size + bump, 2.0)));
+    true
 }
 
 /// A poster, reloaded whenever the engine's art version changes. The cache shares handles by
@@ -1054,10 +1078,7 @@ pub fn load_ep_thumbs(s: &mut App, ids: &[(i64, Option<String>)]) -> bool {
     let mut any = false;
     for (id, path) in ids {
         if let Some(p) = path {
-            if !s.ep_thumbs.get(id).is_some_and(|(k, _)| k == p) {
-                load_into(cache, &mut s.ep_thumbs, *id, p, p, 320.0);
-                any = true;
-            }
+            any |= load_into(cache, &mut s.ep_thumbs, *id, p, p, 320.0);
         }
     }
     any
@@ -1208,6 +1229,7 @@ pub fn apply(s: &mut App, results: Vec<Resp>) -> bool {
             Resp::AppInfo(i) => s.info = Some(i),
             Resp::Diagnostics(blob) => s.pending_copy = Some(blob),
             Resp::Done(msg) => s.toast(msg),
+            Resp::Undoable { text, snap } => s.toast_undo(text, snap),
             Resp::Error(e) => {
                 s.toast_error(e.clone());
                 s.error = Some(e);
@@ -1469,10 +1491,18 @@ pub fn poll(s: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    // the Fix panel counts down a pause AniList asked for, a second at a time
+    if crate::screens::fix::tick(s) {
+        changed = true;
+    }
+    if s.fix.as_ref().is_some_and(|f| f.wait_s.is_some()) {
+        tx.wake_after(Duration::from_secs(1));
+    }
     // toasts: stamp new ones, retire old ones, and wake for the next to leave
     let headless = rune::is_headless();
     for t in s.toasts.iter_mut().filter(|t| t.due.is_none()) {
-        t.due = Some(clock + if t.error { 4.6 } else { 3.2 });
+        // an Undo stays long enough to reach for
+        t.due = Some(clock + if t.undo.is_some() { 8.0 } else if t.error { 4.6 } else { 3.2 });
         changed = true;
     }
     let before = s.toasts.len();

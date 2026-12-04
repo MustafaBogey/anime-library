@@ -724,27 +724,37 @@ fn finish_series(s: &App) -> Option<El> {
 /// "Skip intro", while the opening plays: glass in the up-next card's corner, the opening's
 /// progress filling it in violet.
 fn skip_intro(s: &App) -> Option<El> {
+    let (a, b) = s.play.intro_now()?;
+    Some(skip_pill(s, "pl-skip-intro", "Skip intro", (a, b), playback::skip_intro))
+}
+
+/// "Skip ending", while an ending song with a scene after it plays (`PlayState::ending_now`).
+fn skip_ending(s: &App) -> Option<El> {
+    let (a, b) = s.play.ending_now()?;
+    Some(skip_pill(s, "pl-skip-ending", "Skip ending", (a, b), playback::skip_ending))
+}
+
+fn skip_pill(s: &App, key: &str, label: &str, (a, b): (f64, f64), f: fn(&mut App)) -> El {
     const W: f32 = 168.0;
     let p = &s.play;
-    let (a, b) = p.intro_now()?;
     let frac = ((p.time() - a) / (b - a)).clamp(0.0, 1.0) as f32;
     // it stays put, clear of the bar: a pointer moving toward it reveals the bar, and a button
     // that rose out of the way then would be missed
-    let pill = row().key("pl-skip-intro").pin(None, None, Some(MARGIN + 4.0), Some(150.0))
+    let pill = row().key(key).pin(None, None, Some(MARGIN + 4.0), Some(150.0))
         .w(W).h(48.0).radius(24.0).clip_rounded(24.0).center().cursor(Cursor::Pointer)
         .fill(th::surface_hi().alpha(0.82)).backdrop_blur(24.0).border(1.0, th::violet_hi().alpha(0.36))
         .shadow(14.0, 40.0, Color::BLACK.alpha(0.55))
         .hover(th::violet().alpha(0.18)).press_scale(0.95)
-        .role("button").label("Skip intro").focusable(true)
-        .on_press(|s: &mut App| playback::skip_intro(s))
+        .role("button").label(label).focusable(true)
+        .on_press(move |s: &mut App| f(s))
         .transition(Transition::offset(40.0, 0.0).combined(Transition::opacity()))
         .motion(motion::SMOOTH)
         .child(el().absolute(0.0, 0.0).w(W * frac).h_full().inert()
             .linear_gradient(FRAC_PI_2, [(0.0, th::violet().alpha(0.10)), (1.0, th::violet_lit().alpha(0.30))]))
         .child(row().gap(8.0).items_center().inert()
-            .child(text("Skip intro").font(th::ui(14.0, 600.0)).color(th::text()))
+            .child(text(label).font(th::ui(14.0, 600.0)).color(th::text()))
             .child(icon(&I_NEXT, 15.0).color(th::lavender())));
-    Some(th::ring(pill, 3.0))
+    th::ring(pill, 3.0)
 }
 
 fn pill_button(key: &str, label: String, primary: bool, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
@@ -875,7 +885,7 @@ pub fn view(s: &App, w: f32, h: f32, scale: f32) -> El {
         root = root.child(f);
     } else if let Some(u) = up_next(s) {
         root = root.child(u);
-    } else if let Some(k) = skip_intro(s) {
+    } else if let Some(k) = skip_intro(s).or_else(|| skip_ending(s)) {
         root = root.child(k);
     }
     if let Some(e) = end_panel(s) {

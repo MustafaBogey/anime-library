@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "animerune"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anime-core",
  "anime-intro",

@@ -532,6 +532,21 @@ impl Play {
         (t >= a && t < b - 2.0).then_some((a, b))
     }
 
+    /// The ending song, while the playhead is in it (its last two seconds aside) and a scene
+    /// follows it: (start, end). With only a preview after it, the up-next card covers it.
+    pub fn ending_now(&self) -> Option<(f64, f64)> {
+        if !self.ready() || self.end.is_some() || self.failed.is_some() || self.awaiting.is_some() {
+            return None;
+        }
+        let d = self.snap.duration;
+        let (a, b) = ending_window(&self.snap.chapters, d)?;
+        if !scene_after_ending(&self.snap.chapters, d) {
+            return None;
+        }
+        let t = self.time();
+        (t >= a && t < b - 2.0).then_some((a, b))
+    }
+
     /// The opening of the playing file: its chapters', else AniSkip's when it fits the file.
     pub fn intro_window(&self) -> Option<(f64, f64)> {
         let duration = self.snap.duration;
@@ -687,7 +702,70 @@ pub fn ending_start(chapters: &[anime_mpv::Chapter], duration: f64) -> Option<f6
 /// chapters mark one (a preview after it still plays; the card's Play now skips it), else the
 /// last `UP_NEXT_LEAD` seconds.
 pub fn up_next_lead(chapters: &[anime_mpv::Chapter], duration: f64) -> f64 {
+    if scene_after_ending(chapters, duration) {
+        // a scene after the song: "Skip ending" lands on it, and the card waits for the end
+        return UP_NEXT_LEAD;
+    }
     ending_start(chapters, duration).map_or(UP_NEXT_LEAD, |at| (duration - at).max(UP_NEXT_LEAD))
+}
+
+/// The ending song as (start, end): from `ending_start` to the next chapter, else the file's end.
+pub fn ending_window(chapters: &[anime_mpv::Chapter], duration: f64) -> Option<(f64, f64)> {
+    let a = ending_start(chapters, duration)?;
+    let b = chapters.iter().map(|c| c.time).filter(|t| *t > a + 1.0).fold(duration, f64::min);
+    Some((a, b.min(duration)))
+}
+
+/// What follows the ending song is a scene to stay for, not just the next episode's preview:
+/// a chapter named like one (Epilogue, Extra, Part C, After credits…), or 45 s or more that
+/// isn't all preview, cast list or end card.
+pub fn scene_after_ending(chapters: &[anime_mpv::Chapter], duration: f64) -> bool {
+    let Some((_, b)) = ending_window(chapters, duration) else { return false };
+    if duration - b < 10.0 {
+        return false;
+    }
+    let norm = |t: &str| {
+        t.trim().to_lowercase().trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ' || c == '.').to_string()
+    };
+    let after: Vec<(String, f64)> = chapters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.time >= b - 1.0 && c.time < duration)
+        .map(|(i, c)| {
+            let end = chapters.get(i + 1).map_or(duration, |n| n.time).min(duration);
+            (norm(c.title.as_deref().unwrap_or("")), end - c.time)
+        })
+        .collect();
+    let story = |t: &str| {
+        matches!(t, "epilogue" | "extra" | "part c" | "c part" | "c-part" | "post-credits scene" | "post credits scene"
+            | "post-credits" | "after credits" | "after the credits" | "post episode" | "post-episode" | "stinger")
+    };
+    let filler = |t: &str| {
+        matches!(t, "preview" | "pv" | "next" | "next episode" | "next ep" | "next ep preview" | "next episode preview"
+            | "next ep title" | "next episode title" | "preview end" | "credits end" | "end card" | "endcard" | "cast"
+            | "outro" | "eyecatch" | "yokoku" | "trailer")
+    };
+    if after.iter().any(|(t, len)| story(t) && *len >= 5.0) {
+        return true;
+    }
+    if after.iter().all(|(t, _)| filler(t)) {
+        return false;
+    }
+    duration - b >= 45.0
+}
+
+/// Jump past the ending song, to the scene after it.
+pub fn skip_ending(s: &mut App) {
+    let Some((_, end)) = s.play.ending_now() else { return };
+    let d = s.play.snap.duration;
+    if let Some(p) = player(s)
+        && d > 0.0
+    {
+        let _ = p.seek_abs((end * 1000.0) as i64);
+        s.play.pending_seek = Some(((end / d) as f32, Instant::now()));
+    }
+    note(s, "Ending skipped");
+    poke(s);
 }
 
 /// Jump past the opening.
@@ -750,6 +828,39 @@ mod up_next_tests {
         // "Credits Start" is an ending
         let c = ch(&[("Opening", 0.0), ("Credits Start", 1330.0), ("Credits End", 1420.0)]);
         assert_eq!(ending_start(&c, 1420.0), Some(1330.0));
+    }
+
+    #[test]
+    fn a_scene_after_the_ending_gets_skip_ending_and_a_late_card() {
+        use super::{ending_window, scene_after_ending};
+        // a three-minute extra after the song
+        let c = ch(&[("Opening", 0.0), ("ED", 1147.0), ("Extra", 1237.0), ("PV", 1421.0)]);
+        assert!(scene_after_ending(&c, 1426.0));
+        assert_eq!(ending_window(&c, 1426.0), Some((1147.0, 1237.0)));
+        assert_eq!(up_next_lead(&c, 1426.0), UP_NEXT_LEAD);
+        // a short epilogue, named
+        let c = ch(&[("Opening", 0.0), ("Ending", 1270.0), ("Epilogue", 1340.0)]);
+        assert!(scene_after_ending(&c, 1371.0));
+        // unnamed: 76 s after the song
+        let c = ch(&[("Chapter 01", 0.0), ("Chapter 04", 700.0), ("Chapter 05", 1316.0), ("Chapter 06", 1406.0), ("Chapter 07", 1422.0)]);
+        assert!(scene_after_ending(&c, 1482.0));
+    }
+
+    #[test]
+    fn a_preview_after_the_ending_gets_the_early_card() {
+        use super::scene_after_ending;
+        let short = ch(&[("Opening", 0.0), ("Ending", 1370.0), ("Preview", 1460.0)]);
+        assert!(!scene_after_ending(&short, 1471.0));
+        assert_eq!(up_next_lead(&short, 1471.0), 101.0);
+        // a long preview, named
+        let long = ch(&[("Opening", 0.0), ("ED", 1341.0), ("PV", 1431.0)]);
+        assert!(!scene_after_ending(&long, 1497.0));
+        // a cast list and preview
+        let cast = ch(&[("Opening", 0.0), ("ED", 1381.0), ("PV", 1471.0), ("Cast", 1482.0)]);
+        assert!(!scene_after_ending(&cast, 1543.0));
+        // the song runs to the end
+        let none = ch(&[("Opening", 0.0), ("Ending", 1330.0)]);
+        assert!(!scene_after_ending(&none, 1420.0));
     }
 
     #[test]

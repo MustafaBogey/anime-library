@@ -37,11 +37,13 @@
 //! to (by mpv's playlist entry ids), so a `FileLoaded` or `Ended` left over from an earlier load
 //! (even of the same file) can't be taken for the latest one's.
 
+mod audio;
 mod ffi;
 mod loads;
 mod state;
 
 pub use state::{Chapter, EndReason, Event, Snapshot, Stats, Track, TrackKind};
+pub use audio::{AudioRead, read_audio};
 
 use ffi::{Api, Value};
 use rune::NativeSurface;

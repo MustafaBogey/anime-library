@@ -78,7 +78,7 @@ fn header(s: &App, id: i64, width: f32, reduced: bool) -> El {
     let (total, watched, seasons) = match detail {
         Some(d) => {
             let live: Vec<&Episode> = d.t.episodes.iter().filter(|e| !e.missing).collect();
-            let seasons = d.tabs.iter().filter(|t| matches!(t, Tab::Season(n) if *n > 0)).count();
+            let seasons = d.tabs.iter().filter(|t| matches!(t, Tab::Season(n) if app::is_real_season(&d.t, *n))).count();
             (live.len() as i64, live.iter().filter(|e| e.watched).count() as i64, seasons)
         }
         None => card.map(|t| (t.episodes, t.watched_n, 0)).unwrap_or((0, 0, 0)),

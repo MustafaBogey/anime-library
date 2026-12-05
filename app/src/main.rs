@@ -16,6 +16,7 @@ mod app;
 mod components;
 mod data;
 mod icon_art;
+mod listen;
 mod playback;
 mod screens;
 mod theme;

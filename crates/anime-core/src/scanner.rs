@@ -410,6 +410,7 @@ impl Scanner {
                     let existing: Vec<PathBuf> = existing.into_iter().filter(|r| still.contains(r)).collect();
                     self.flag_missing(&existing);
                     self.carry_moved_state();
+                    self.drop_gone_episodes(&existing);
                     self.prune_stale_titles(&existing);
                     Ok::<(), String>(())
                 })();
@@ -453,6 +454,7 @@ impl Scanner {
                         let roots: Vec<PathBuf> = roots.into_iter().filter(|r| still.contains(r)).collect();
                         self.flag_missing(&roots);
                         self.carry_moved_state();
+                        self.drop_gone_episodes(&roots);
                         self.prune_stale_titles(&roots);
                     } else {
                         self.scan_title(&folder, None, None)?;
@@ -1940,6 +1942,51 @@ impl Scanner {
         }
     }
 
+    /// Rows of files that are surely gone (see [`surely_gone`]) leave the library once the scan
+    /// has carried their watch state to wherever they moved: a deleted episode stops showing as
+    /// "file missing". A drive or share that dropped out keeps its rows: its files aren't surely
+    /// gone, and a show folder that is itself the mount point is left empty (kept too).
+    fn drop_gone_episodes(&self, existing_roots: &[PathBuf]) {
+        let Ok(conn) = self.db.conn() else { return };
+        let prefixes: Vec<String> = existing_roots
+            .iter()
+            .map(|r| normalize_path(&r.to_string_lossy()))
+            .collect();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT e.id, e.path_key, e.file_path, coalesce(t.folder_path, '')
+             FROM episodes e LEFT JOIN titles t ON t.id = e.title_id WHERE e.missing = 1",
+        ) else {
+            return;
+        };
+        let rows: Vec<(i64, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        drop(stmt);
+        let mut guard = crate::GuardCache::default();
+        let mut dirs: HashMap<PathBuf, bool> = HashMap::new();
+        let mut filled: HashMap<String, bool> = HashMap::new();
+        for (id, key, file_path, folder) in rows {
+            let covered = prefixes
+                .iter()
+                .any(|p| key.starts_with(&format!("{}/", p)) || key == *p);
+            if !covered || guard.file_protected(Path::new(&file_path)) || !surely_gone(Path::new(&file_path), &mut dirs) {
+                continue;
+            }
+            // the show's folder (a loose title's: its file's) must still hold something
+            let still_filled = *filled.entry(folder.clone()).or_insert_with(|| {
+                let f = Path::new(&folder);
+                let dir = if f.is_dir() { Some(f) } else { f.parent() };
+                dir.is_some_and(|d| !folder.is_empty() && std::fs::read_dir(d).is_ok_and(|mut it| it.next().is_some()))
+            });
+            if !still_filled {
+                continue;
+            }
+            let _ = conn.execute("DELETE FROM thumb_jobs WHERE target_type = 'episode' AND target_id = ?1", [id]);
+            let _ = conn.execute("DELETE FROM episodes WHERE id = ?1 AND missing = 1", [id]);
+        }
+    }
+
     fn prune_stale_titles(&self, existing_roots: &[PathBuf]) {
         let Ok(conn) = self.db.conn() else { return };
         let prefixes: Vec<String> = existing_roots
@@ -2518,6 +2565,14 @@ static SPECIAL_WORD_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(?:specials?|ovas?|oads?|movies?|films?|extras?|bonus|nc|ncop|nced|openings?|endings?|trailers?|pvs?|picture dramas?|others?)\b").unwrap()
 });
 
+/// Whether a folder or tab name reads as extras (Specials, OVAs, Other, Trailers, NC…) and
+/// names no season ("Season 2 OVAs" is a season): such a folder that lost the specials slot
+/// gets a tab after the real seasons.
+pub fn is_extras_name(name: &str) -> bool {
+    static SEASON: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(?:season|s\d+|part|cour)\b").unwrap());
+    SPECIAL_WORD_RE.is_match(name).unwrap_or(false) && !SEASON.is_match(name).unwrap_or(false)
+}
+
 /// A special's name without its own number, version and bracketed tags, letters and digits only:
 /// what tells one kind of special from another in a folder.
 fn special_label(stem: &str) -> String {
@@ -2671,6 +2726,16 @@ pub(crate) fn franchise_numbered_seasons(files: &[(u32, f64, bool)]) -> Vec<u32>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extras_folders_read_as_extras_and_seasons_do_not() {
+        for n in ["Other", "Trailers", "Extras", "NC", "PVs", "Bonus"] {
+            assert!(super::is_extras_name(n), "{n}");
+        }
+        for n in ["Season 2", "Season 1 OVAs", "Part 2", "S2 Extras", "Duskreach"] {
+            assert!(!super::is_extras_name(n), "{n}");
+        }
+    }
+
     #[test]
     fn the_likeliest_folder_keeps_a_contested_slot() {
         let keeper = |slot: u32, kids: &[&str]| {
@@ -3106,6 +3171,38 @@ mod tests {
         // under an empty folder: a drive or share not mounted there
         std::fs::create_dir_all(f.root.join("External")).unwrap();
         assert!(!surely_gone(&f.root.join("External/Gamma/Gamma - 01.mkv"), &mut dirs));
+    }
+
+    #[test]
+    fn a_deleted_episode_leaves_but_a_dropped_mount_keeps_its_rows() {
+        let f = Fixture::new();
+        let add = |folder: &str, file: &str, number: f64| {
+            let dir = f.root.join(folder);
+            let key = normalize_path(&dir.to_string_lossy());
+            let tid = f.scanner.upsert_title(folder, &dir, &key).unwrap();
+            let path = dir.join(file);
+            if !path.exists() {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, b"x").unwrap();
+            }
+            f.scanner.upsert_episodes(tid, &path, &ParseResult::new(1, number, None, "low")).unwrap();
+            path
+        };
+        // a show with one episode deleted
+        add("Shows/Alpha", "Alpha - 01.mkv", 1.0);
+        let deleted = add("Shows/Alpha", "Alpha - 02.mkv", 2.0);
+        std::fs::remove_file(&deleted).unwrap();
+        // a show folder that is a mount point, left empty when its drive dropped out
+        let unmounted = add("Shows/Mounted", "Mounted - 01.mkv", 1.0);
+        std::fs::remove_file(&unmounted).unwrap();
+        let conn = f.scanner.db.conn().unwrap();
+        conn.execute("UPDATE episodes SET watched = 1", []).unwrap();
+        f.scanner.flag_missing(std::slice::from_ref(&f.root));
+        f.scanner.drop_gone_episodes(std::slice::from_ref(&f.root));
+        let left: Vec<String> = f.rows().into_iter().map(|r| r.2).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.iter().any(|p| p.ends_with("Alpha - 01.mkv")));
+        assert!(left.iter().any(|p| p.ends_with("Mounted - 01.mkv")), "an empty show folder keeps its rows");
     }
 
     #[test]

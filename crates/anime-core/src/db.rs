@@ -123,7 +123,8 @@ CREATE TABLE IF NOT EXISTS online_title_state (
   retry_at        INTEGER
 );
 
--- anime-core: AniSkip opening times per MAL entry and episode (`skip_times.rs`); misses too.
+-- anime-core: AniSkip opening and ending times per MAL entry and episode (`skip_times.rs`);
+-- misses too. `ed_asked` is 0 on rows cached before endings were asked for (asked again).
 CREATE TABLE IF NOT EXISTS online_skip (
   mal_id          INTEGER NOT NULL,
   episode         INTEGER NOT NULL,
@@ -132,7 +133,28 @@ CREATE TABLE IF NOT EXISTS online_skip (
   op_end          REAL,
   episode_length  REAL,
   fetched_at      INTEGER NOT NULL,
+  ed_start        REAL,
+  ed_end          REAL,
+  ed_length       REAL,
+  ed_asked        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(mal_id, episode)
+);
+
+-- anime-core: openings and endings found by listening (`audio_marks.rs`), per file: a state per
+-- part (0 its chapters mark it, 1 found at start–end, 2 not found) and the season's size then (a
+-- part not found is listened for again once the season grows).
+CREATE TABLE IF NOT EXISTS audio_marks (
+  path_key     TEXT PRIMARY KEY,
+  file_size    INTEGER NOT NULL,
+  file_mtime   TEXT NOT NULL,
+  op_state     INTEGER NOT NULL,
+  op_start     REAL,
+  op_end       REAL,
+  ed_state     INTEGER NOT NULL,
+  ed_start     REAL,
+  ed_end       REAL,
+  season_size  INTEGER NOT NULL,
+  checked_at   INTEGER NOT NULL
 );
 
 -- anime-core: what AniList says about an entry (`about.rs`): kept for every entry the job
@@ -281,6 +303,8 @@ impl Db {
         // anime-core: online episode titles and season mappings (`online_titles.rs`). New
         // tables only, created if missing: nothing existing is altered.
         conn.execute_batch(ONLINE_SCHEMA).map_err(|e| e.to_string())?;
+        // anime-core: AniSkip ending times beside the opening's (`skip_times.rs`)
+        crate::skip_times::ensure_ending_columns(&conn);
         // anime-core: the episode tracker's count mapping, nullable columns added when missing
         // (older rows read as "not counted yet")
         for (table, wanted) in [

@@ -16,6 +16,8 @@ use anime_core::{
     AppInfo, ContinueItem, CoreEvent, Error as CoreError, FolderSeason, Library, LibraryView, LoadedEpisode, MatchCandidate,
     OpenOptions, PlaybackSession, PlaylistEntry, ScanStatusInfo, Settings, SettingsPatch, TitleDetail, WatchSnapshot,
 };
+use crate::listen::Listener;
+use anime_core::skip_times::OnlineSkip;
 use rune::Waker;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -116,8 +118,8 @@ pub struct PlayLoad {
 
 pub enum Resp {
     Ready,
-    /// An episode's AniSkip opening (for files without chapters), or `None`.
-    Intro { serial: u64, episode: i64, intro: Option<anime_core::skip_times::OnlineIntro> },
+    /// An episode's AniSkip opening and ending (for files whose chapters don't mark them), or `None`.
+    Intro { serial: u64, episode: i64, intro: Option<anime_core::skip_times::OnlineSkip> },
     Library(LibraryView),
     Continue(Vec<ContinueItem>),
     Title(TitleDetail),
@@ -188,14 +190,38 @@ fn off_queue(lib: &Arc<Library>, push: &(impl Fn(Resp) + Clone + Send + 'static)
     let _ = std::thread::Builder::new().name(name.into()).spawn(move || push(f(&lib)));
 }
 
-/// Look up the episode's AniSkip opening off the worker thread (a cache hit is instant, a
-/// lookup takes a moment), so playback never waits on it.
-fn ask_intro(lib: &Arc<Library>, out: &Sender<Resp>, waker: &Waker, serial: u64, episode: i64) {
-    let (lib, out, waker) = (lib.clone(), out.clone(), waker.clone());
+/// Look up the episode's opening and ending off the worker thread, so playback never waits on
+/// it: what listening found in the file (`listen.rs`), else AniSkip's (a cache hit is instant, a
+/// lookup takes a moment). When its season hasn't been listened to yet, the listener does it
+/// next and the answer is sent again once it has (a few seconds).
+fn ask_intro(lib: &Arc<Library>, out: &Sender<Resp>, waker: &Waker, serial: u64, episode: i64, listener: Option<&Listener>) {
+    let (lib, out, waker, listener) = (lib.clone(), out.clone(), waker.clone(), listener.cloned());
     std::thread::spawn(move || {
-        let intro = lib.online_intro(episode);
-        let _ = out.send(Resp::Intro { serial, episode, intro });
+        let online = lib.online_skip(episode);
+        let answer = || {
+            let (op, ed) = lib.audio_marks(episode);
+            if op.is_none() && ed.is_none() {
+                return online;
+            }
+            let o = online.unwrap_or_default();
+            Some(OnlineSkip { op: op.or(o.op), ed: ed.or(o.ed) })
+        };
+        let _ = out.send(Resp::Intro { serial, episode, intro: answer() });
         waker();
+        let Some(listener) = listener else { return };
+        let Some((title, season, false)) = lib.audio_place(episode) else { return };
+        if !lib.audio_work().contains(&(title, season)) {
+            return;
+        }
+        listener.hurry_episode(title, season, episode);
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_secs(1));
+            if lib.audio_place(episode).is_some_and(|p| p.2) {
+                let _ = out.send(Resp::Intro { serial, episode, intro: answer() });
+                waker();
+                return;
+            }
+        }
     });
 }
 
@@ -223,6 +249,8 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
         }
     };
     let events = lib.subscribe();
+    // openings and endings by listening, for files whose chapters don't mark them
+    let listener = if workers { Listener::start(lib.clone()) } else { None };
     push(Resp::Ready);
     push(Resp::Scan(lib.scan_status()));
     let mut open_title: Option<i64> = None;
@@ -239,6 +267,9 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
         }
         while let Ok(r) = reqs.try_recv() {
             todo.push(r);
+        }
+        if let Some(l) = &listener {
+            l.set_playing(play.is_some());
         }
         let (mut want_lib, mut want_cont, mut want_title, mut want_scan, mut want_settings) = (false, false, false, false, false);
         // the open panel's folders after a scan, its match after the title was looked at again
@@ -293,7 +324,7 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
                         Ok((sess, load)) => {
                             play = Some(sess);
                             crate::timing::mark("worker: session loaded, PlayLoad sent");
-                            ask_intro(&lib, &out, &waker, load.serial, load.entry.episode_id);
+                            ask_intro(&lib, &out, &waker, load.serial, load.entry.episode_id, listener.as_ref());
                                 push(Resp::PlayLoad(load));
                         }
                         Err(e) => push(Resp::PlayFailed { serial, msg: play_error(&e) }),
@@ -320,7 +351,7 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
                         match p.sess.advance_on_eof(time, duration) {
                             Ok(Some(l)) => {
                                 let load = p.answer(&lib, l, None);
-                                ask_intro(&lib, &out, &waker, load.serial, load.entry.episode_id);
+                                ask_intro(&lib, &out, &waker, load.serial, load.entry.episode_id, listener.as_ref());
                                 push(Resp::PlayLoad(load));
                             }
                             Ok(None) if at_end => {
@@ -340,7 +371,7 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
                         match p.sess.step(delta, time, duration) {
                             Ok(Some(l)) => {
                                 let load = p.answer(&lib, l, None);
-                                ask_intro(&lib, &out, &waker, load.serial, load.entry.episode_id);
+                                ask_intro(&lib, &out, &waker, load.serial, load.entry.episode_id, listener.as_ref());
                                 push(Resp::PlayLoad(load));
                             }
                             Ok(None) => push(Resp::PlayKept { serial: p.serial }),
@@ -376,7 +407,14 @@ fn worker(dir: PathBuf, workers: bool, reqs: Receiver<Req>, out: Sender<Resp>, w
                 }
                 Req::Library => { want_lib = true; Ok(()) }
                 Req::Continue => { want_cont = true; Ok(()) }
-                Req::Title(id) => { open_title = Some(id); want_title = true; Ok(()) }
+                Req::Title(id) => {
+                    open_title = Some(id);
+                    want_title = true;
+                    if let Some(l) = &listener {
+                        l.hurry(id);
+                    }
+                    Ok(())
+                }
                 Req::CloseTitle => { open_title = None; Ok(()) }
                 Req::SetEpisodeWatched(id, on) => lib.set_episode_watched(id, on),
                 Req::SetEpisodesWatched(ids, on) => ids.iter().try_for_each(|id| lib.set_episode_watched(*id, on)),

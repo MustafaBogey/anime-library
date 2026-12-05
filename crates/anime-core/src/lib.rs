@@ -16,6 +16,7 @@
 //! and never runs automatically.
 
 pub mod about;
+pub mod audio_marks;
 pub mod artfinder;
 pub mod backfill;
 pub mod db;

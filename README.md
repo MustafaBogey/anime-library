@@ -53,8 +53,10 @@ Rust, and every screen was designed to feel like a streaming service you'd actua
 - **Skips that count.** Tap ±10 and a frosted bubble counts the run: +10, +20, +30.
 - **A seek bar in chapters.** The bar splits into the episode's own parts (Opening, Part A,
   Part B, Ending), and hovering one names it.
-- **Skip intro, Up next.** Skip the opening (from the file's chapters, or AniSkip when it has
-  none). When an episode ends, a countdown ring rolls you into the next one.
+- **Skip intro, Skip ending, Up next.** Skip the opening and the ending song, found from the
+  file's chapters, else by listening: the song a season's episodes share is the opening or the
+  ending, so files without chapters get them too (AniSkip fills in the rest). Up next comes up
+  with the ending song, and a countdown ring rolls you into the next episode.
 - **Its own title bar.** The window is chrome-free; the top bar is the title bar.
 - **Spring motion everywhere,** and it respects your system's reduced-motion setting.
 

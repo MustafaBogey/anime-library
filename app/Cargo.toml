@@ -1,6 +1,6 @@
 [package]
 name = "animerune"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 publish = false
 description = "Anime Library: a native anime library and player, built with Rune"

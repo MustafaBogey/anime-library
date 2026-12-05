@@ -954,16 +954,34 @@ pub fn is_titled(display: &str, season: i64, number: f64, end: Option<f64>) -> b
     display != anime_core::fallback_title(season, number, end, None) && display != anime_core::fallback_title(season, number, end, Some("oped"))
 }
 
-/// Season tabs: each regular season in order, then OP/ED when there are any.
+/// Season tabs: each regular season in order, then OVA / Specials, then extras folders that have
+/// tabs of their own (Other, Trailers…), then OP/ED when there are any.
 pub fn tabs_of(t: &TitleDetail) -> Vec<Tab> {
     let mut seasons: Vec<i64> = t.episodes.iter().filter(|e| !is_oped(e)).map(|e| e.season).collect();
-    seasons.sort();
+    seasons.sort_by_key(|&n| (season_rank(t, n), n));
     seasons.dedup();
     let mut tabs: Vec<Tab> = seasons.into_iter().map(Tab::Season).collect();
     if t.episodes.iter().any(is_oped) {
         tabs.push(Tab::OpEd);
     }
     tabs
+}
+
+/// Where a season's tab sorts: 0 a real season, 1 OVA / Specials, 2 an extras folder the scanner
+/// gave a slot of its own because Specials already held slot 0 (its label is the folder's name).
+fn season_rank(t: &TitleDetail, n: i64) -> u8 {
+    if n == 0 {
+        return 1;
+    }
+    match t.season_labels.get(&n.to_string()) {
+        Some(l) if anime_core::scanner::is_extras_name(l) => 2,
+        _ => 0,
+    }
+}
+
+/// Whether a season tab is one of the show's real seasons (not Specials, not an extras folder).
+pub fn is_real_season(t: &TitleDetail, n: i64) -> bool {
+    season_rank(t, n) == 0
 }
 
 pub fn tab_label(t: &TitleDetail, tab: Tab) -> String {
@@ -984,7 +1002,7 @@ pub fn default_tab(t: &TitleDetail, tabs: &[Tab]) -> Option<Tab> {
         .or_else(|| t.episodes.iter().filter(live).find(|e| !e.watched && e.season > 0));
     next.map(|e| Tab::Season(e.season))
         .filter(|x| tabs.contains(x))
-        .or_else(|| tabs.iter().copied().find(|x| matches!(x, Tab::Season(n) if *n > 0)))
+        .or_else(|| tabs.iter().copied().find(|x| matches!(x, Tab::Season(n) if is_real_season(t, *n))))
         .or_else(|| tabs.first().copied())
 }
 

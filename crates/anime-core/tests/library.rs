@@ -930,3 +930,47 @@ fn default_data_dir_env_override() {
     #[cfg(target_os = "macos")]
     assert!(d.starts_with(Path::new(&std::env::var("HOME").unwrap()).join("Library/Application Support")));
 }
+
+#[test]
+fn listening_results_follow_the_file() {
+    use anime_core::audio_marks::Found;
+    let f = two_show_fixture();
+    let alpha = title_id(&f, "Alpha Show");
+    let beta = title_id(&f, "Beta Show");
+    // every season of two or more episodes is due, the single-season show's and both of Beta's
+    let mut work = f.lib.audio_work();
+    work.sort();
+    assert_eq!(work, {
+        let mut w = vec![(alpha, 1), (beta, 1), (beta, 2)];
+        w.sort();
+        w
+    });
+    let eps = f.lib.audio_season(alpha, 1);
+    assert_eq!(eps.len(), 3);
+    assert!(eps.iter().all(|e| e.known.is_none() && e.due(3)));
+
+    // E1: opening by listening, ending marked by chapters; E2, E3: nothing shared found
+    f.lib.save_audio_marks(eps[0].id, Found::At(80.0, 170.0), Found::Chapters, 3);
+    f.lib.save_audio_marks(eps[1].id, Found::Nothing, Found::Nothing, 3);
+    f.lib.save_audio_marks(eps[2].id, Found::Nothing, Found::Nothing, 3);
+    let (op, ed) = f.lib.audio_marks(eps[0].id);
+    assert_eq!(op.map(|w| (w.start, w.end)), Some((80.0, 170.0)));
+    assert_eq!(ed, None, "chapters mark it: nothing from listening");
+    assert_eq!(f.lib.audio_place(eps[0].id), Some((alpha, 1, true)));
+    assert!(!f.lib.audio_work().contains(&(alpha, 1)), "done for this season's size");
+
+    // a new episode arrives: the parts not found are listened for again, the found ones aren't
+    f.exec(&format!(
+        "INSERT INTO episodes (title_id, season, episode_number, file_path, path_key, missing)
+         SELECT title_id, 1, 4, file_path || '.4', path_key || '.4', 0 FROM episodes WHERE id = {}",
+        eps[0].id
+    ));
+    assert!(f.lib.audio_work().contains(&(alpha, 1)));
+    let eps = f.lib.audio_season(alpha, 1);
+    assert_eq!(eps.iter().filter(|e| e.due(4)).count(), 3, "E2, E3 and the new E4");
+
+    // a replaced file (another size) is listened to again
+    f.exec(&format!("UPDATE episodes SET file_size = 12345 WHERE id = {}", eps[0].id));
+    assert_eq!(f.lib.audio_marks(eps[0].id), (None, None));
+    assert_eq!(f.lib.audio_place(eps[0].id), Some((alpha, 1, false)));
+}

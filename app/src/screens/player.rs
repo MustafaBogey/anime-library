@@ -660,18 +660,26 @@ fn up_next(s: &App) -> Option<El> {
             .child(el().size(54.0, 54.0)
                 .child(el().absolute(0.0, 0.0).child(ring(54.0, frac)))
                 .child(el().absolute(0.0, 0.0).size(54.0, 54.0).center().child(icon(&I_PLAY, 20.0).color(Color::WHITE)))));
+    let secondary = |key: &str, label: &str, f: fn(&mut App)| {
+        row().key(key).h(32.0).px(14.0).items_center().radius(16.0).cursor(Cursor::Pointer)
+            .fill(Color::WHITE.alpha(0.07)).border(1.0, Color::WHITE.alpha(0.14))
+            .hover(Color::WHITE.alpha(0.07)).press_scale(0.95).motion(motion::SNAPPY).role("button").label(label)
+            .on_press(move |s: &mut App| f(s))
+            .child(text(label).font(th::ui(12.5, 600.0)).color(th::text()))
+    };
+    // the card is up with the ending song: when a preview plays before the next episode, Skip
+    // ending lands on it (when nothing does, Play now is the skip)
+    let skip = p.ending_now().is_some_and(|e| e.after != playback::After::Nothing);
     let actions = row().gap(8.0).pt(4.0)
         .child(row().key("pl-up-play").h(32.0).px(14.0).gap(6.0).items_center().radius(16.0).cursor(Cursor::Pointer)
             .linear_gradient(FRAC_PI_2, [(0.0, th::violet()), (1.0, th::violet_lit())]).shadow(0.0, 16.0, th::violet().alpha(0.5))
             .hover(Color::WHITE.alpha(0.08)).press_scale(0.95).motion(motion::SNAPPY).role("button").label("Play now")
             .on_press(|s: &mut App| playback::play_next(s))
             .child(text("Play now").font(th::ui(12.5, 600.0)).color(Color::WHITE)))
-        .child(row().key("pl-up-cancel").h(32.0).px(14.0).items_center().radius(16.0).cursor(Cursor::Pointer)
-            .fill(Color::WHITE.alpha(0.07)).border(1.0, Color::WHITE.alpha(0.14))
-            .hover(Color::WHITE.alpha(0.07)).press_scale(0.95).motion(motion::SNAPPY).role("button").label("Cancel")
-            .on_press(|s: &mut App| playback::cancel_up_next(s))
-            .child(text("Cancel").font(th::ui(12.5, 600.0)).color(th::text())));
-    let card = row().key("pl-upnext").pin(None, None, Some(MARGIN + 4.0), Some(if p.shown { 176.0 } else { 40.0 })).w(440.0).padding(12.0).gap(16.0)
+        .children(skip.then(|| secondary("pl-up-skip-ending", "Skip ending", playback::skip_ending)))
+        .child(secondary("pl-up-cancel", "Cancel", playback::cancel_up_next));
+    let card = row().key("pl-upnext").pin(None, None, Some(MARGIN + 4.0), Some(if p.shown { 176.0 } else { 40.0 }))
+        .w(if skip { 500.0 } else { 440.0 }).padding(12.0).gap(16.0)
         .items_center().radius(22.0)
         .fill(th::surface_hi().alpha(0.80)).backdrop_blur(26.0).border(1.0, th::violet_hi().alpha(0.30))
         .shadow(18.0, 50.0, Color::BLACK.alpha(0.6)).box_shadow(rune::Shadow { blur: 50.0, color: th::violet().alpha(0.22), ..Default::default() })
@@ -729,10 +737,11 @@ fn skip_intro(s: &App) -> Option<El> {
     Some(skip_pill(s, "pl-skip-intro", "Skip intro", (a, b), playback::skip_intro))
 }
 
-/// "Skip ending", while an ending song with a scene after it plays (`PlayState::ending_now`).
+/// "Skip ending", while the ending song plays (`Play::ending_now`) and the up-next card isn't up
+/// (a scene follows the song, or the card was cancelled); else the card carries it.
 fn skip_ending(s: &App) -> Option<El> {
-    let (a, b) = s.play.ending_now()?;
-    Some(skip_pill(s, "pl-skip-ending", "Skip ending", (a, b), playback::skip_ending))
+    let e = s.play.ending_now()?;
+    Some(skip_pill(s, "pl-skip-ending", "Skip ending", (e.start, e.end), playback::skip_ending))
 }
 
 fn skip_pill(s: &App, key: &str, label: &str, (a, b): (f64, f64), f: fn(&mut App)) -> El {

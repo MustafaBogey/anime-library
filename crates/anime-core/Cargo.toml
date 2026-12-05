@@ -24,3 +24,5 @@ parking_lot = "0.12"
 chrono = "0.4"
 once_cell = "1"
 fancy-regex = "0.19"
+# audio fingerprints: openings and endings found by listening (`audio_marks.rs`)
+rusty-chromaprint = "0.3"

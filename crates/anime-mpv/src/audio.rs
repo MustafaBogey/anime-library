@@ -50,7 +50,9 @@ pub fn read_audio(dll: &Path, file: &Path, from: f64, length: f64, rate: u32, sc
                 (api.set_option_string)(h, kc.as_ptr(), vc.as_ptr());
             }
         };
-        let (start, len, rate_s) = (format!("{from:.3}"), format!("{:.3}", length.max(0.05)), rate.to_string());
+        // a probe still plays a moment (to null): some decoders (Opus) give nothing for the first
+        // tens of milliseconds, and mpv calls a file that plays nothing an error
+        let (start, len, rate_s) = (format!("{from:.3}"), format!("{:.3}", if read { length } else { 2.0 }), rate.to_string());
         for (k, v) in [
             // nothing of the user's mpv setup, no window, no sound card
             ("config", "no"),
@@ -72,6 +74,8 @@ pub fn read_audio(dll: &Path, file: &Path, from: f64, length: f64, rate: u32, sc
             ("audio-samplerate", rate_s.as_str()),
             ("audio-format", "s16"),
             ("untimed", "yes"),
+            // the null output (a probe) otherwise plays in real time
+            ("ao-null-untimed", "yes"),
             ("start", start.as_str()),
             ("length", len.as_str()),
         ] {
@@ -117,8 +121,8 @@ pub fn read_audio(dll: &Path, file: &Path, from: f64, length: f64, rate: u32, sc
                 ffi::EVENT_END_FILE => {
                     if !ev.data.is_null() {
                         let e = &*(ev.data as *const ffi::EventEndFile);
-                        // MPV_END_FILE_REASON_ERROR
-                        if e.reason == 4 {
+                        // MPV_END_FILE_REASON_ERROR (a probe that got the length has what it needs)
+                        if e.reason == 4 && (read || result.duration <= 0.0) {
                             failed = Some(api.err(e.error));
                         }
                     }

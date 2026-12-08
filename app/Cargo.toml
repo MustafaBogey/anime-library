@@ -1,0 +1,47 @@
+[package]
+name = "animerune"
+version = "1.1.0"
+edition = "2024"
+publish = false
+description = "Anime Library: a native anime library and player, built with Rune"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3", features = ["native-file-dialog"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anime-core = { path = "../crates/anime-core" }
+anime-mpv = { path = "../crates/anime-mpv" }
+anime-intro = { path = "../crates/anime-intro" }
+# the same `image` Rune decodes with: the glance reads a poster's colours from its file
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+# the same crate anime-mpv uses: where the window opens (the monitor under the pointer)
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+# the store worker's tests seed a temporary library (the same SQLite anime-core links)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+# Cargo doesn't inherit a dependency's patches; Rune asks apps to repeat its table at the same rev.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "cfcbb9c391f849e55a8da26d7e8cc905174071f3" }
+
+[workspace]
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[features]
+profile = ["rune/frame-profile"]

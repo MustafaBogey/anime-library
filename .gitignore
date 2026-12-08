@@ -1,0 +1,23 @@
+# Rust build output
+target/
+# the portable build (app/tools/package.ps1)
+dist/
+
+*.log
+.DS_Store
+.opencode/
+opencode.json
+
+# verification captures (kept on disk, too large for history)
+app/docs/polish*/
+app/docs/player/
+app/docs/gpu/
+app/docs/screens/
+app/*.png
+app/docs/skip/
+
+# libmpv, per system (not in git: the Windows build is 118 MB). Windows: put libmpv-2.dll here.
+# macOS and Linux use the system mpv (brew install mpv / your distribution).
+bin/*.dll
+bin/*.dylib
+bin/*.so*
